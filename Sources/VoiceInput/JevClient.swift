@@ -3,6 +3,7 @@ import Security
 import Darwin
 
 struct JevSettings: Codable {
+    /// 旧版に戻したときのために保持する設定。
     var dictation = false
     var meeting = false
     var shadow = true

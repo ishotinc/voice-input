@@ -13,8 +13,9 @@ enum OpenAIKeychain {
         return key.hasPrefix("sk-") && !key.hasPrefix("sk-ant-") && key.count >= 20
             && key.unicodeScalars.allSatisfy { $0.isASCII && !CharacterSet.whitespacesAndNewlines.contains($0) }
     }
-    static func read() -> String? {
+    static func read(allowInteraction: Bool = true) -> String? {
         var q = query; q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne
+        if !allowInteraction { q[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
         var result: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let data = result as? Data,
               let key = String(data: data, encoding: .utf8), !key.isEmpty else { return nil }
@@ -50,7 +51,7 @@ enum OpenAIAPI {
             case .invalidKey: return "OpenAI の API キーは sk- で始まる文字列です（Claude のキー sk-ant- はここには入れません）。"
             case .keychain(let status): return "キーチェーンに保存できませんでした（\(status)）。"
             case .http(let code, let message): return "OpenAI API がエラーを返しました（\(code)）: \(message)"
-            case .refusal: return "OpenAI のモデルが応答を控えました。仕上げを中止しました。"
+            case .refusal: return "OpenAI のモデルが応答を控えました。"
             case .truncated: return "OpenAI API の応答が途中で切れました。"
             case .failed(let message): return "OpenAI API が応答を作れませんでした: \(message)"
             }

@@ -12,11 +12,11 @@
 ```sh
 brew install whisper-cpp
 mkdir -p ~/.voice-input/models
-curl -L -o ~/.voice-input/models/ggml-large-v3-turbo-q5_0.bin \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+curl -L -o ~/.voice-input/models/ggml-large-v3-q5_0.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin
 ```
 
-確かめ方: `which whisper-cli` がパスを返し、モデルのファイルが 500MB 前後あること。
+確かめ方: `which whisper-cli` がパスを返し、モデルのファイルが 約 1.1GB あること。
 
 ## アプリ
 
@@ -38,7 +38,9 @@ AI はシステム設定を代わりに操作しない。利用者に次を頼�
 
 確かめ方: `./finish-setup.sh` を実行し、案内どおりに ⌥Space で話してもらう。
 
-## AI 補正（任意）
+## AI をつなぐ（任意）
+
+音声入力の貼り付けに AI は使わない。自動の語（貼り付けた後に文章を AI へ1回送り、繰り返し直された語を辞書に足す）と、会議の議事録に使う。つなぐと文章が AI へ送られることを利用者に伝え、要らなければ飛ばす。
 
 次のどれかを利用者に選んでもらい、「設定…」の「AI」タブの「接続先」で同じものを選んでもらう。AI は API キーを代わりに入力せず、ログインも代わりにしない。
 

@@ -46,7 +46,7 @@ def main():
     def recognize(pcm, language="ja", prompt=""):
         audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         result = mlx_whisper.transcribe(audio, path_or_hf_repo=args.model,
-            language=language, initial_prompt=prompt or None, temperature=0.0,
+            language=language, initial_prompt=prompt or None, temperature=(0.0, 0.2, 0.4),
             condition_on_previous_text=False, without_timestamps=True, verbose=None)
         mx.synchronize()
         return result["text"].strip()

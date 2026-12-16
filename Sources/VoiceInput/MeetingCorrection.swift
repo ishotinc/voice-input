@@ -118,9 +118,8 @@ enum MeetingCorrection {
         // A different local recognizer supplies independent candidates instead of
         // repeating the same deterministic large-v3 decoding with a short hint.
         let primary = record.recognitionModel ?? settings.resolvedMeetingModel.lastPathComponent
-        let alternate = settings.resolvedModel
-        let reviewModel = alternate.lastPathComponent != primary && FileManager.default.fileExists(atPath: alternate.path)
-            ? alternate : settings.resolvedMeetingModel
+        let reviewModel = reviewModel(primaryName: primary, alternate: settings.meetingDefaultModel,
+                                      fallback: settings.resolvedMeetingModel)
         let notes = record.correctionNotes ?? []
         let originals = record.uncorrected ?? record.utterances
         let uncertain = originals.filter { u in notes.contains { $0.hasPrefix(u.id + ":") } }
@@ -140,6 +139,11 @@ enum MeetingCorrection {
             } catch { Log.write("会議再認識に失敗、元の発言と要確認を保持") }
         }
         return result
+    }
+
+    static func reviewModel(primaryName: String, alternate: URL, fallback: URL,
+                            exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> URL {
+        alternate.lastPathComponent != primaryName && exists(alternate) ? alternate : fallback
     }
     static func correct(record: inout MeetingRecord, cancelled: @escaping () -> Bool, progress: (String) -> Void, audioReview: Bool = true, alternatives: [String: String] = [:], screenReferences: [(at: Double, text: String)] = []) throws {
         guard !record.utterances.isEmpty else { return }

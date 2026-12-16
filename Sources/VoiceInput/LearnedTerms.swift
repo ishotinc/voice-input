@@ -319,7 +319,7 @@ final class LearnedTermsStore {
     }
 }
 
-/// Whisper に渡すヒント。画面の語 → 最近よく直された語 → 顧客資料の語 → 既存辞書の順に載せ、長さを抑える。
+/// Whisper に渡すヒント。手書きの辞書 → 自動で足した語 → 顧客資料 → 画面の語の順に載せ、長さを抑える。
 /// ラベル語（「参考表記:」）は出力に漏れるので付けず、語を「、」で並べるだけにする。
 enum HintPrompt {
     static let lead = "以下は日本語の作業指示です。"
@@ -329,7 +329,7 @@ enum HintPrompt {
         var words: [String] = []
         var seen = Set<String>()
         var length = 0
-        for word in screen + learned + client + dictionary {
+        for word in dictionary + learned + client + screen {
             let w = word.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !w.isEmpty, w.count <= 40, !w.contains("\n"), seen.insert(w).inserted else { continue }
             guard length + w.count + 1 <= limit else { continue }

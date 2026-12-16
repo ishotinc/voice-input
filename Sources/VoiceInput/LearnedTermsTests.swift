@@ -4,10 +4,11 @@ import Foundation
 /// 一時フォルダだけを使い、~/.voice-input には触らない。
 enum LearnedTermsTests {
     static func run() -> Bool {
+        let previousLogSetting = Log.testSkipsFile
+        Log.testSkipsFile = true
+        defer { Log.testSkipsFile = previousLogSetting }
         var passed = true
         func check(_ name: String, _ good: Bool) { print((good ? "✅ " : "❌ ") + "自動の語: " + name); passed = passed && good }
-        Log.testSkipsFile = true
-        defer { Log.testSkipsFile = false }
         let now = Date()
         func daysAgo(_ n: Int) -> String { LearnedTerms.day(now.addingTimeInterval(-Double(n) * 86400)) }
         func obs(_ w: String, _ c: String) -> LearnedTerms.Observation { .init(wrong: w, correct: c) }
@@ -93,9 +94,10 @@ enum LearnedTermsTests {
 
         // Whisper のヒントの順番
         let hint = HintPrompt.build(screen: ["画面語"], learned: ["直した語"], client: ["顧客語"], dictionary: ["辞書語", "画面語"])
-        check("ヒントは画面→直した語→顧客→辞書の順・重複なし", hint == "以下は日本語の作業指示です。画面語、直した語、顧客語、辞書語。")
+        check("ヒントは手書き→自動→顧客→画面の順・重複なし", hint == "以下は日本語の作業指示です。辞書語、画面語、直した語、顧客語。")
         let long = HintPrompt.build(screen: (0..<100).map { "語\($0)" }, learned: [], dictionary: (0..<100).map { "辞書\($0)" })
         check("ヒントは長さを抑える", long.count <= HintPrompt.lead.count + HintPrompt.limit + 1)
+        check("画面語が多くても手書きの語を残す", long.contains("辞書0"))
         var recent = LearnedTermsFile()
         recent.pairs = [LearnedPair(wrong: "ア", correct: "Old", count: 9, lastSeen: daysAgo(5), lastUsed: daysAgo(5), seenOnScreen: true, registered: true),
                         LearnedPair(wrong: "イ", correct: "New", count: 1, lastSeen: daysAgo(0), lastUsed: daysAgo(0), seenOnScreen: true, registered: true),

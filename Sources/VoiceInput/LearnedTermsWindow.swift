@@ -74,7 +74,7 @@ final class LearnedTermsWindowController: NSWindowController, NSTableViewDataSou
     private func reload() {
         rows = store.registered
         table.reloadData()
-        summary.stringValue = "AI補正が直した語を数えて、画面に出ていた語は1回、そうでない語は\(LearnedTerms.countToRegister)回で足しています。"
+        summary.stringValue = "貼り付け後にAIで語を確認します。画面に出ていた語は1回、そうでない語は\(LearnedTerms.countToRegister)回で足しています。"
             + "いま\(rows.count)件（上限\(LearnedTerms.registeredLimit)件・\(LearnedTerms.expiryDays)日使わなければ外れます）。外した語はもう足しません。"
         updateButton()
     }

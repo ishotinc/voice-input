@@ -1,6 +1,6 @@
 import AppKit
 
-/// AI 補正の失敗と再接続の結果を出す小さな窓。前面のアプリを奪わないので、押したあと元のアプリへ貼り付けられる。
+/// 前面のアプリの操作を妨げずに、AI 再接続や録音のやり直しの結果を知らせる。
 final class AIStatusPanel {
     struct Action {
         let title: String
@@ -15,10 +15,8 @@ final class AIStatusPanel {
 
     private var panel: NSPanel?
     private var targets: [Target] = []
-    private var autoClose: DispatchWorkItem?
 
-    /// autoCloseAfter を渡すと、その秒数で閉じる（録音前の短い知らせ）。
-    func show(message: String, actions: [Action], autoCloseAfter: TimeInterval? = nil) {
+    func show(message: String, actions: [Action]) {
         close()
         let label = NSTextField(wrappingLabelWithString: message)
         label.preferredMaxLayoutWidth = 320
@@ -51,26 +49,11 @@ final class AIStatusPanel {
         }
         panel = window
         window.orderFrontRegardless()
-        if let autoCloseAfter {
-            let work = DispatchWorkItem { [weak self] in self?.close() }
-            autoClose = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + autoCloseAfter, execute: work)
-        }
     }
 
     func close() {
-        autoClose?.cancel()
-        autoClose = nil
         panel?.close()
         panel = nil
         targets = []
-    }
-
-    /// 見た目の確認用。画面を撮らずに、窓の中身だけを PNG に書き出す。
-    func renderContent(to url: URL) -> Bool {
-        guard let view = panel?.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
-        view.cacheDisplay(in: view.bounds, to: rep)
-        guard let data = rep.representation(using: .png, properties: [:]) else { return false }
-        return (try? data.write(to: url)) != nil
     }
 }

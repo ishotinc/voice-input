@@ -71,13 +71,13 @@ enum CodexCLI {
         return .codexLoginRequired
     }
 
-    static func checkLogin() throws {
+    static func checkLogin(cancelled: (() -> Bool)? = nil) throws {
         guard let path else { throw Polisher.PolishError.codexMissing }
         let started = ProcessInfo.processInfo.systemUptime
         defer { Log.write(String(format: "Codexログイン確認 %.3f秒", ProcessInfo.processInfo.systemUptime - started)) }
         // 状態は標準エラーに出る。未ログインは終了コード 1 なので、出力で判定する。中身はログに書かない。
         let data = try Polisher.runCLI(path: path, arguments: ["login", "status"], timeout: 15, stage: "Codexログイン確認",
-                                       keepStderr: true, acceptFailureExit: true)
+                                       cancelled: cancelled, keepStderr: true, acceptFailureExit: true)
         if let problem = loginState(data) { throw problem }
     }
 

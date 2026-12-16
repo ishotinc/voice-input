@@ -1,13 +1,14 @@
 import Foundation
 
-/// 連携切れの検知と未解決の文章を、偽の claude / codex と一時フォルダで確かめる。
+/// 連携切れの検知と復旧録音の選択を、偽の claude / codex と一時フォルダで確かめる。
 /// キーチェーン・実物の CLI・~/.voice-input の recovery と tmp には触らない。
 enum AILinkTests {
     static func run() -> Bool {
+        let previousLogSetting = Log.testSkipsFile
+        Log.testSkipsFile = true
+        defer { Log.testSkipsFile = previousLogSetting }
         var passed = true
         func check(_ name: String, _ good: Bool) { print((good ? "PASS: " : "FAIL: ") + name); passed = passed && good }
-        Log.testSkipsFile = true
-        defer { Log.testSkipsFile = false }
 
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("voice-link-" + UUID().uuidString, isDirectory: true)
@@ -93,7 +94,6 @@ enum AILinkTests {
         check("偽の CLI の未ログインで切れた状態になる", isLogin(monitor.status, tool: "Claude Code"))
         if case .login(_, let path, let arguments) = monitor.status.fix { check("ログインの導線は claude auth login", path == claude.path && arguments == ["auth", "login"]) }
         else { check("ログインの導線は claude auth login", false) }
-        check("「!」のアイコンを作れる", AILinkIcon.image() != nil && AILinkIcon.image()?.isTemplate == false)
         now += 29
         check("切れているあいだも30秒までは待つ", !monitor.isDue)
         now += 1
@@ -104,17 +104,21 @@ enum AILinkTests {
         check("切れた→戻ったの変化を知らせる", changes.contains { $0.0 == .connected && $0.1.fix != nil } && changes.contains { $0.0.fix != nil && $0.1 == .connected })
         check("定期の確認は補正を呼ばない", count("polish-calls") == 0 && count("auth-calls") >= 3)
 
-        // 実際の補正の失敗も同じ状態にする
+        // 認証状態の確認は通るが、再接続で実際の応答がログイン切れになる。
         flag("expired", "1")
-        let polisher = Polisher(model: "test-model", effort: "low", route: AIRoute(provider: .claude))
-        func polishError() -> Error? { do { _ = try polisher.polish("試験の文です。", timeout: 5); return nil } catch { return error } }
-        Polisher.resetAuthentication(.claude)
         monitor = makeMonitor()
         monitor.checkNow()
-        monitor.reportPolish(polishError(), provider: .claude)
-        check("本番のログイン切れでも切れた状態になる", isLogin(monitor.status, tool: "Claude Code"))
+        let reconnect = AIConnection.reconnect(provider: .claude)
+        monitor.reportReconnect(reconnect, provider: .claude)
+        check("実際の応答でログイン切れを検出すると再接続にも反映する",
+              isLogin(monitor.status, tool: "Claude Code") && monitor.tracker.needsRealResponseCheck)
+        let beforeExpiredCheck = count("polish-calls")
+        monitor.checkNow()
+        check("軽い確認が通っても応答がログイン切れなら案内を残す",
+              isLogin(monitor.status, tool: "Claude Code")
+                  && monitor.tracker.needsRealResponseCheck
+                  && count("polish-calls") == beforeExpiredCheck + 1)
         let probesWhileExpired = count("polish-calls")
-        check("軽い確認が通っても本番の失敗なら解除しない", monitor.tracker.needsRealResponseCheck && monitor.status.fix != nil)
         now += 10
         monitor.checkNow()
         check("確認の間隔を守って実際の応答は聞かない", count("polish-calls") == probesWhileExpired && monitor.status.fix != nil)
@@ -145,8 +149,8 @@ enum AILinkTests {
         check("利用上限は状態の説明を出す", monitor.status.blockedMessage?.contains("利用上限") == true)
         monitor.checkNow()
         check("利用上限は軽い確認が通っても説明を残す", monitor.status.blockedMessage != nil)
-        monitor.clearPolishBlock(); monitor.checkNow()
-        check("次の録音で利用上限の説明を外す", monitor.status == .connected)
+        monitor.reportPolish(nil, provider: .claude)
+        check("AIの応答が戻れば利用上限の状態を解消する", monitor.status == .connected)
         monitor.reportPolish(URLError(.notConnectedToInternet), provider: .claude)
         check("通信の失敗では状態を変えない", monitor.status == .connected)
         monitor.reportPolish(Polisher.PolishError.timedOut, provider: .claude)
@@ -184,37 +188,12 @@ enum AILinkTests {
         check("コマンドが無いときはログインを促さず説明する", monitor.status.fix == nil && monitor.status.blockedMessage?.contains("Codex CLI が見つかりません") == true)
         provider = nil
         monitor.checkNow()
-        check("高速入力モードでは確認しない", monitor.status == .unknown && monitor.tracker.provider == nil)
+        check("接続先が未指定なら状態を初期化する", monitor.status == .unknown && monitor.tracker.provider == nil)
         provider = .claude
 
-        // 未解決の文章の保存
-        let folder = dir.appendingPathComponent("recovery", isDirectory: true)
-        let store = PendingPolishStore(folder: folder)
-        func item(_ text: String, at seconds: TimeInterval) -> PendingPolish {
-            PendingPolish(id: UUID().uuidString, createdAt: Date(timeIntervalSince1970: seconds), text: text, styleWarnings: ["語"], targetBundleID: "com.example.app",
-                          recordingName: "rec-\(Int(seconds)).wav", keepAudio: false, clientFolder: "")
-        }
-        let older = item("先に失敗した長い文章です。", at: 1_800_000_000), newer = item("後から失敗した文章です。", at: 1_800_000_100)
-        check("未解決の文章を保存できる", (try? store.save(older)) != nil && (try? store.save(newer)) != nil)
-        let saved = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        check("本人だけが読める 0600 で保存する", !saved.isEmpty && saved.allSatisfy { (try? fm.attributesOfItem(atPath: $0.path)[.posixPermissions] as? Int) == 0o600 })
-        check("フォルダは 0700", (try? fm.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int) == 0o700)
-        check("一時ファイルを残さない", saved.allSatisfy { !$0.lastPathComponent.hasSuffix(".tmp") })
-        let reloaded = PendingPolishStore(folder: folder).loadAll()
-        check("再起動相当で読み戻せる（新しいものから）", reloaded == [newer, older])
-        let unrelated = folder.appendingPathComponent("2026-10-23-other.txt"), broken = folder.appendingPathComponent("unpolished-broken.json")
-        try? "残す".write(to: unrelated, atomically: true, encoding: .utf8)
-        try? "{".write(to: broken, atomically: true, encoding: .utf8)
-        check("読めないファイルは飛ばす", store.loadAll() == [newer, older] && fm.fileExists(atPath: broken.path))
-        check("id の形が違うものは消さない", { store.remove(id: "../2026-10-23-other"); return fm.fileExists(atPath: unrelated.path) }())
-        let replaced = PendingPolish(id: newer.id, createdAt: newer.createdAt, text: "置き換え後です。", styleWarnings: [], targetBundleID: nil, recordingName: nil, keepAudio: false, clientFolder: "")
-        check("同じ id は増やさず置き換える", (try? store.save(replaced)) != nil && store.loadAll().count == 2 && store.loadAll().first?.text == "置き換え後です。")
-        store.remove(id: older.id)
-        check("解決したものだけ外す", store.loadAll() == [replaced])
-        store.remove(id: replaced.id)
-        check("すべて解決すると空になる", store.loadAll().isEmpty)
-        try? fm.removeItem(at: broken); try? fm.removeItem(at: unrelated)
 
+        let folder = dir.appendingPathComponent("recovery", isDirectory: true)
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
         // 録音ファイル: 別の録音の解決に引きずられない
         func wav(_ name: String, _ date: Date) { fm.createFile(atPath: folder.appendingPathComponent(name).path, contents: Data(count: 40_000), attributes: [.modificationDate: date]) }
         let base = Date(timeIntervalSince1970: 1_800_000_000)
@@ -223,7 +202,6 @@ enum AILinkTests {
         try? fm.removeItem(at: folder.appendingPathComponent("rec-first.wav")); try? fm.removeItem(at: folder.appendingPathComponent("rec-second.wav"))
 
         Polisher.resetAuthentication(.claude)
-        if !AppDelegate.runLinkMenuTests(folder: folder, cliPath: claude.path) { passed = false }
         return passed
     }
 }

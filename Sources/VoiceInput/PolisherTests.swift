@@ -2,6 +2,9 @@ import Foundation
 
 struct PolisherTests {
     static func run() -> Bool {
+        let previousLogSetting = Log.testSkipsFile
+        Log.testSkipsFile = true
+        defer { Log.testSkipsFile = previousLogSetting }
         final class Counts: @unchecked Sendable {
             let lock = NSLock()
             var calls = 0
@@ -39,7 +42,7 @@ struct PolisherTests {
         counts.lock.lock()
         let single = counts.calls == 1 && counts.failures == 0
         counts.lock.unlock()
-        check("録音中の認証と並列の仕上げ待ちで認証を1回だけ実行", started && completed && single)
+        check("事前の認証と並列の呼び出しで認証を1回だけ実行", started && completed && single)
 
         let rejected = Polisher.AuthenticationCache()
         var denied = false
@@ -81,6 +84,21 @@ struct PolisherTests {
             _ = try Polisher.runCLI(path: "/usr/bin/false", arguments: [], timeout: .infinity, stage: "異常終了テスト")
             check("無期限でも異常終了はエラーになる", false)
         } catch { check("無期限でも異常終了はエラーになる", true) }
+        let startedCLI = ProcessInfo.processInfo.systemUptime
+        do {
+            _ = try Polisher.runCLI(
+                path: "/bin/sleep",
+                arguments: ["5"],
+                timeout: .infinity,
+                stage: "キャンセルテスト",
+                cancelled: { ProcessInfo.processInfo.systemUptime - startedCLI > 0.05 }
+            )
+            check("実行中のCLIはキャンセルですぐに止まる", false)
+        } catch Polisher.PolishError.cancelled {
+            check("実行中のCLIはキャンセルですぐに止まる", ProcessInfo.processInfo.systemUptime - startedCLI < 2)
+        } catch {
+            check("実行中のCLIはキャンセルですぐに止まる", false)
+        }
         return failed == 0
     }
 }

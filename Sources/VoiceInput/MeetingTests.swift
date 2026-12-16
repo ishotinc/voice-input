@@ -3,7 +3,17 @@ import AVFoundation
 
 enum MeetingTests {
     static func run() -> Bool {
+        let previousLogSetting = Log.testSkipsFile
+        Log.testSkipsFile = true
+        defer { Log.testSkipsFile = previousLogSetting }
         var results: [(String, Bool)] = []
+        let defaultSettings = Settings()
+        let selectedReviewModel = MeetingCorrection.reviewModel(primaryName: Paths.largeV3Model.lastPathComponent,
+                                                                alternate: defaultSettings.meetingDefaultModel,
+                                                                fallback: defaultSettings.resolvedMeetingModel,
+                                                                exists: { $0 == Paths.turboModel })
+        results.append(("会議のlarge-v3認識はturboを別モデルで照合する",
+                        defaultSettings.meetingDefaultModel == Paths.turboModel && selectedReviewModel == Paths.turboModel))
         do {
             var r = MeetingRecord(title: "保存障害テスト", meetingCode: "")
             r.utterances = [.init(id: "1", speaker: "テスト", start: 0, end: 1, text: "消してはいけない元の発言", source: "test")]
@@ -114,15 +124,19 @@ enum MeetingTests {
             let items = (0..<30).map { n in MeetingUtterance(id: "\(n)", speaker: "A", start: Double(n), end: Double(n + 1), text: String(repeating: "文", count: 1000), source: "test") }
             let groups = MeetingMinutes.batches(items)
             results.append(("長い会議の全発言を順序通り保持", groups.count == 3 && groups.flatMap { $0 } == items))
-            try r.save(); let loaded = try MeetingRecord.load(r.directory)
+            let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: storage) }
+            try r.save(in: storage)
+            let loaded = try MeetingRecord.load(r.directory(in: storage))
             results.append(("再開用データの保存と復元", loaded.utterances == r.utterances && loaded.id == r.id))
             r.generatedTitle = "広告予算と公開日程の確認"
-            try r.nameFolder()
-            let renamed = try MeetingRecord.load(r.directory)
-            results.append(("フォルダ名変更後も会議IDと保存先を復元", renamed.id == r.id && renamed.directory == r.directory && r.directory.lastPathComponent.contains("広告予算")))
+            try r.nameFolder(in: storage)
+            let renamed = try MeetingRecord.load(r.directory(in: storage))
+            results.append(("フォルダ名変更後も会議IDと保存先を復元",
+                            renamed.id == r.id && renamed.directory(in: storage) == r.directory(in: storage)
+                            && r.directory(in: storage).lastPathComponent.contains("広告予算")))
             r.title = ""
             results.append(("予定名が空なら余分な区切りを省略", !r.displayTitle.contains("｜｜") && r.displayTitle.hasSuffix("｜広告予算と公開日程の確認")))
-            try FileManager.default.removeItem(at: r.directory)
         } catch { results.append(("例外: \(error)", false)) }
         var interrupted = MeetingRecord(title: "停止テスト", meetingCode: "")
         interrupted.captureError = "マイク再接続失敗"

@@ -27,7 +27,7 @@ final class IncrementalCorrection {
                   cancelled: @escaping () -> Bool = { false }) -> ResultValue {
         let requestID = UUID().uuidString
         let fallback = ResultValue(text: text, adopted: false, needsClaude: true, requestID: requestID, revision: revision)
-        guard settings.canSend, meeting ? settings.meeting : settings.dictation else { return fallback }
+        guard meeting, settings.canSend, settings.meeting else { return fallback }
         let references = (try? JSONDecoder().decode([ClientDictionary.Entry].self, from: Data(dictionary.utf8))) ?? []
         let spans = CorrectionCandidates.make(text, references: references, screen: screen)
         guard !spans.isEmpty else { return fallback }

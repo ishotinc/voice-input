@@ -4,12 +4,11 @@ import AppKit
 struct SettingsSnapshot {
     var idle: Bool
     var useScreenContext: Bool
-    var shareScreenContext: Bool
     var contextStatus: String
     var hasClientFolder: Bool
     var provider: AIProvider
     var providerTitles: [String]
-    var aiStatus: String
+    var aiStatus: String?
     var claudeKeyTitle: String
     var openAIKeyTitle: String
     var clientFolder: String
@@ -17,6 +16,7 @@ struct SettingsSnapshot {
     var meetingStatus: String
     var googleTitle: String
     var googleEnabled: Bool
+    var modelTitle: String
     var learnTerms: Bool = true
     var syncTextReplacements: Bool = true
     var learnedTitle: String = "自動で足した語…"
@@ -24,11 +24,12 @@ struct SettingsSnapshot {
 
 /// 設定ウィンドウから頼む操作。中身は AppDelegate の既存の処理を呼ぶ。
 enum SettingsCommand {
-    case toggleScreenContext, toggleCloudContext, editStyle, registerName, openTerms, showPermissions, revealApp, openLog
+    case toggleScreenContext, registerName, openTerms, showPermissions, revealApp, openLog
     case selectProvider(AIProvider), reconnectAI, setClaudeKey, setOpenAIKey, showJev
     case chooseClientFolder, clearClientFolder
     case connectGoogle, openMeetingData
     case toggleLearnTerms, showLearnedTerms, toggleTextReplacements
+    case openModelHelp
 }
 
 /// メニューバーのアプリには「ファイル」メニューが無いので、⌘W をここで受ける。
@@ -62,7 +63,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         @objc func fire(_ sender: Any?) { run(sender) }
     }
 
-    private static let paneSize = NSSize(width: 560, height: 330)
+    private static let paneSize = NSSize(width: 580, height: 360)
+    static let reconnectTitle = "会議用AIに再接続"
 
     private let snapshot: () -> SettingsSnapshot
     private let perform: (SettingsCommand) -> Void
@@ -123,13 +125,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - タブの中身
 
     private func generalRows() -> [[NSView]] {
-        [
+        let model = NSTextField(labelWithString: "")
+        model.textColor = .secondaryLabelColor
+        refreshers.append { model.stringValue = $0.modelTitle }
+        return [
+            [caption("音声認識モデル"), row(model, button("入れ方を開く…", .openModelHelp))],
             [caption("入力画面"), checkbox("入力画面を参考にする（端末内）", .toggleScreenContext, on: \.useScreenContext, enabled: \.idle)],
             [caption(""), value(\.contextStatus)],
-            [caption("文体"), button("仕上げの文体を設定…", .editStyle, enabled: \.idle)],
             [caption("言葉"), row(button("用語辞書を開く", .openTerms), button("人名の読みを登録…", .registerName, enabled: { $0.idle && $0.hasClientFolder }))],
-            [caption("自動の語"), row(checkbox("AIが直した語を辞書に足す", .toggleLearnTerms, on: \.learnTerms, enabled: \.idle),
-                                     button(titled: \.learnedTitle, .showLearnedTerms))],
+            [caption("自動の語"),
+             row(checkbox("貼り付け後にAIで語を確認し辞書に追加", .toggleLearnTerms, on: \.learnTerms, enabled: \.idle),
+                 button(titled: \.learnedTitle, .showLearnedTerms))],
+            [caption(""), secondaryLabel("認識した文章を選んだAIに送ります。貼った文章は変わりません。",
+                                         fontSize: NSFont.smallSystemFontSize)],
             [caption("ユーザ辞書"), checkbox("英字の語を Mac のユーザ辞書へ写す（週1回・システム設定を自動で操作）", .toggleTextReplacements, on: \.syncTextReplacements, enabled: \.idle)],
             [caption("権限"), button("権限を確認…", .showPermissions)],
             [caption("アプリ"), row(button("Finder で表示", .revealApp), button("ログを開く", .openLog))],
@@ -137,13 +145,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func aiRows() -> [[NSView]] {
-        [
+        let statusCaption = caption("接続状態")
+        let status = secondaryLabel("")
+        let reconnect = button(Self.reconnectTitle, .reconnectAI, enabled: \.idle)
+        refreshers.append { snapshot in
+            let visible = snapshot.aiStatus != nil
+            status.stringValue = snapshot.aiStatus ?? ""
+            statusCaption.isHidden = !visible
+            status.isHidden = !visible
+            reconnect.isHidden = !visible
+        }
+        return [
             [caption("接続先"), providerPopup()],
-            [caption("接続状態"), value(\.aiStatus)],
-            [caption(""), button("AIに再接続", .reconnectAI, enabled: \.idle)],
+            [caption(""), secondaryLabel("会議の議事録と、自動の語の確認にだけ使います。\n音声入力の貼り付けには使いません。")],
+            [statusCaption, status],
+            [caption(""), reconnect],
             [caption("APIキー"), row(button(titled: \.claudeKeyTitle, .setClaudeKey, enabled: \.idle), button(titled: \.openAIKeyTitle, .setOpenAIKey, enabled: \.idle))],
-            [caption("画面"), checkbox("画面の参考情報もAIに送る", .toggleCloudContext, on: \.shareScreenContext, enabled: \.idle)],
-            [caption("Jev"), button("Jevの設定…", .showJev)],
+            [caption("Jev"), button("会議用のJevの設定…", .showJev)],
         ]
     }
 
@@ -181,6 +199,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             grid.topAnchor.constraint(equalTo: container.topAnchor, constant: 24),
             grid.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 24),
             grid.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -24),
+            grid.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -24),
         ])
         return container
     }
@@ -198,10 +217,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         return stack
     }
 
-    private func value(_ text: KeyPath<SettingsSnapshot, String>, truncatesMiddle: Bool = false) -> NSTextField {
-        let label = NSTextField(wrappingLabelWithString: "")
+    private func secondaryLabel(_ text: String, fontSize: CGFloat = NSFont.systemFontSize) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .systemFont(ofSize: fontSize)
         label.textColor = .secondaryLabelColor
+        label.preferredMaxLayoutWidth = 400
         label.widthAnchor.constraint(equalToConstant: 400).isActive = true
+        return label
+    }
+
+    private func value(_ text: KeyPath<SettingsSnapshot, String>, truncatesMiddle: Bool = false) -> NSTextField {
+        let label = secondaryLabel("")
         if truncatesMiddle {
             label.maximumNumberOfLines = 1
             label.cell?.lineBreakMode = .byTruncatingMiddle
@@ -256,15 +282,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         return popup
     }
 
-    /// 見た目の確認用。架空の値で各タブの中身を PNG に書き出す（キーチェーンも画面も使わない）。
-    static func renderSample(to folder: URL) -> Bool {
-        let sample = SettingsSnapshot(
-            idle: true, useScreenContext: true, shareScreenContext: true, contextStatus: "画面参照: 128文字（AI校正へ送信）",
-            hasClientFolder: true, provider: .claude,
-            providerTitles: AIProvider.allCases.map(\.menuTitle), aiStatus: "Claude Code Max に接続できました",
+    private static func sampleSnapshot() -> SettingsSnapshot {
+        SettingsSnapshot(
+            idle: true, useScreenContext: true, contextStatus: "端末内のみ・128文字を取得",
+            hasClientFolder: true, provider: .codexCLI,
+            providerTitles: AIProvider.allCases.map(\.menuTitle),
+            aiStatus: "会議の議事録に使う Codex のログインが必要です。",
             claudeKeyTitle: "Claude APIキーを設定…", openAIKeyTitle: "OpenAI APIキーを設定…",
             clientFolder: "~/Documents/company/clients/very-long-client-folder-name/documents/minutes",
-            clientStatus: "顧客辞書: 準備済み", meetingStatus: "会議モード・待機中", googleTitle: "Googleドライブを連携…", googleEnabled: true)
+            clientStatus: "顧客辞書: 準備済み", meetingStatus: "会議モード・待機中", googleTitle: "Googleドライブを連携…",
+            googleEnabled: true, modelTitle: DictationModelState.largeV3.title, learnedTitle: "自動で足した語（200件）…")
+    }
+
+    /// 見た目の確認用。架空の値で各タブの中身を PNG に書き出す（キーチェーンも画面も使わない）。
+    static func renderSample(to folder: URL) -> Bool {
+        let sample = sampleSnapshot()
         let controller = SettingsWindowController(snapshot: { sample }, perform: { _ in })
         guard let tabs = controller.window?.contentViewController as? NSTabViewController else { return false }
         var saved = true
@@ -278,5 +310,63 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             saved = saved && (rep.representation(using: .png, properties: [:]).map { (try? $0.write(to: url)) != nil } ?? false)
         }
         return saved
+    }
+}
+
+extension SettingsWindowController {
+    static func runSelfTests() -> Bool {
+        _ = NSApplication.shared
+        var sample = sampleSnapshot()
+        var toggledLearning = false
+        var openedModelHelp = false
+        let controller = SettingsWindowController(snapshot: { sample }) { command in
+            if case .toggleLearnTerms = command {
+                sample.learnTerms.toggle()
+                toggledLearning = true
+            }
+            if case .openModelHelp = command { openedModelHelp = true }
+        }
+        guard let tabs = controller.window?.contentViewController as? NSTabViewController,
+              tabs.tabViewItems.count == 4,
+              let general = tabs.tabViewItems[0].viewController?.view,
+              let ai = tabs.tabViewItems[1].viewController?.view else {
+            print("FAIL: 設定の4タブを開く")
+            return false
+        }
+
+        func descendants(of view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(descendants)
+        }
+
+        let generalViews = descendants(of: general)
+        let generalLabels = generalViews.compactMap { ($0 as? NSTextField)?.stringValue }
+        let generalButtons = generalViews.compactMap { $0 as? NSButton }
+        let learning = generalButtons.first { $0.title == "貼り付け後にAIで語を確認し辞書に追加" }
+        learning?.performClick(nil)
+        generalButtons.first { $0.title == "入れ方を開く…" }?.performClick(nil)
+        let modelPassed = generalLabels.contains("音声認識モデル:")
+            && generalLabels.contains("large-v3（正確さ優先）") && openedModelHelp
+        let generalPassed = generalLabels.contains("認識した文章を選んだAIに送ります。貼った文章は変わりません。")
+            && generalLabels.contains("端末内のみ・128文字を取得")
+            && !generalButtons.contains { $0.title.contains("文体") }
+            && toggledLearning && learning?.state == .off
+
+        tabs.selectedTabViewItemIndex = 1
+        let aiViews = descendants(of: ai)
+        let aiLabels = aiViews.compactMap { ($0 as? NSTextField)?.stringValue }
+        let aiButtons = aiViews.compactMap { $0 as? NSButton }
+        let reconnect = aiButtons.first { $0.title == "会議用AIに再接続" }
+        let reconnectVisible = reconnect?.isHidden == false
+        sample.aiStatus = nil
+        controller.refresh()
+        let aiPassed = aiLabels.contains("会議の議事録と、自動の語の確認にだけ使います。\n音声入力の貼り付けには使いません。")
+            && aiButtons.contains { $0.title == "会議用のJevの設定…" }
+            && !aiButtons.contains { $0.title.contains("画面の参考情報") }
+            && reconnectVisible && reconnect?.isHidden == true
+
+        print("\(generalPassed ? "PASS" : "FAIL"): 一般タブで自動の語の送信と画面参照の範囲を案内し、切り替えられる")
+        print("\(modelPassed ? "PASS" : "FAIL"): 一般タブで音声認識モデルを表示し、入れ方を開ける")
+        print("\(aiPassed ? "PASS" : "FAIL"): AIタブで用途を案内し、会議用の操作を表示する")
+        return generalPassed && modelPassed && aiPassed
     }
 }

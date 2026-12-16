@@ -3,15 +3,10 @@ import AVFoundation
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
+    nonisolated(unsafe) static var settingsReadOnlyForChecks = false
+
     enum State {
         case idle, recording, processing
-        var label: String {
-            switch self {
-            case .idle: return "待機中"
-            case .recording: return "録音中"
-            case .processing: return "変換中"
-            }
-        }
     }
 
     private var statusItem: NSStatusItem!
@@ -29,91 +24,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var automaticMeetingCode: String?
     private var meetingContinuity = MeetingContinuity()
     private var suppressedMeetingCode: String?
-    private var liveDictation: LiveDictation?
     private var dictationQueue = DictationQueue()
-    private let progressPanel = MenuProgress()
+    private var termLearning = TermLearning(currentSettings: { Settings.load(readOnly: true) })
+    private let menuProgress = MenuProgress()
+    private var queuedRecognition: [Int: MenuProgress.Recognition] = [:]
     private var pendingDraft: String?
-    /// AI 補正に失敗して未解決の文章。ディスクにも同じものを置き、再起動しても扱える。
-    private struct FailedPolish {
-        let id: String
-        let createdAt: Date
-        let result: FormatResult
-        /// 再起動をまたいだものは nil。やり直すときに今の設定で作る。
-        let job: PolishJob?
-        let target: NSRunningApplication?
-        let targetBundleID: String?
-        let recordingName: String?
-        let keepAudio: Bool
-        let clientFolder: String
-
-        init(id: String = UUID().uuidString, createdAt: Date = Date(), result: FormatResult, job: PolishJob, target: NSRunningApplication?,
-             recordingName: String?, keepAudio: Bool, clientFolder: String) {
-            self.id = id; self.createdAt = createdAt; self.result = result; self.job = job; self.target = target
-            targetBundleID = target?.bundleIdentifier
-            self.recordingName = recordingName; self.keepAudio = keepAudio; self.clientFolder = clientFolder
-        }
-
-        init(restoring item: PendingPolish) {
-            id = item.id; createdAt = item.createdAt
-            result = FormatResult(text: item.text, styleWarnings: item.styleWarnings)
-            job = nil
-            target = item.targetBundleID.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first }
-            targetBundleID = item.targetBundleID
-            recordingName = item.recordingName; keepAudio = item.keepAudio; clientFolder = item.clientFolder
-        }
-
-        var pending: PendingPolish {
-            PendingPolish(id: id, createdAt: createdAt, text: result.text, styleWarnings: result.styleWarnings,
-                          targetBundleID: targetBundleID, recordingName: recordingName, keepAudio: keepAudio, clientFolder: clientFolder)
-        }
-
-        func resolvedJob() -> PolishJob { job ?? pending.restoredJob(settings: Settings.load()) }
-    }
-    /// 新しいものが先頭。主スレッドだけで触る。
-    private var failedPolishes: [FailedPolish] = []
-    private var failedPolish: FailedPolish? { failedPolishes.first }
     private var recoveryFolder = Paths.root.appendingPathComponent("recovery", isDirectory: true)
-    private lazy var pendingStore = PendingPolishStore(folder: recoveryFolder)
-    private lazy var linkMonitor = AILinkMonitor(activeProvider: { [weak self] in
-        guard let self, self.settings.polishWithClaude else { return nil }
-        return self.settings.aiProvider
-    })
-    /// 録音中にログインが済んだら、録音が終わってから文章の補正を勧める。
-    private var offerPendingWhenIdle = false
-    private var linkNoticeShown = false
-    private var pendingKeySettingsProvider: AIProvider?
-    /// テストで状態遷移を通すための境界差し替え。通常実行では未設定。
-    private var keySettingsStatusOverride: AILinkStatus?
-    private var keySettingsOpenerForCheck: ((AIProvider) -> Void)?
-    private var pendingKeyNoticeForCheck: (() -> Void)?
-    private var enqueueKeySettingsOpen: (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }
+    private lazy var linkMonitor = AILinkMonitor(activeProvider: { [weak self] in self?.activeMeetingAIProvider })
+    private var lastMeetingAIContext: (MeetingController.State, Bool)?
+    /// 自己テストでは録音せず会議の状態を差し替える。
+    private var meetingActivityForCheck: (state: MeetingController.State, isBusy: Bool, status: String)?
     private var loginPanelOpen = false
-    /// 失敗中のメニューの確認起動だけ true。
+    /// 復旧テストでは実環境の解決履歴を使わない。
     private var ignoreRecoveryResolution = false
     /// 自己テストだけ true。
     private var avoidKeychainForCheck = false
     private let aiPanel = AIStatusPanel()
-    private var settings = Settings.load()
+    private let recoveryNoticePanel = AIStatusPanel()
+    private let modelGuidePanel = AIStatusPanel()
+    private var settings = Settings.load(readOnly: AppDelegate.settingsReadOnlyForChecks)
     private var permissionsWindow: PermissionsWindowController?
 
     private var state: State = .idle {
-        didSet {
-            updateStatusIcon()
-            if state == .idle {
-                schedulePendingKeySettingsIfNeeded()
-                if offerPendingWhenIdle { offerPendingAfterLogin() }
-            }
-        }
+        didSet { updateStatusIcon() }
     }
     private var history: [String] = []          // 直近5件。メモリだけ。ディスクに残さない
     private var lastWarnings: [String] = []
-    private lazy var polishStatus = Self.readyStatus(for: settings.aiProvider)
-    private var contextStatus = "画面参照: 次の録音開始時に取得"
+    private var polishStatus: String?
+    private var contextStatus = "端末内のみ・次の録音開始時に取得"
     private var clientStatus = "顧客資料: フォルダ未選択"
-    private var recordingPreparation: ReferencePreparation?
     private var recordingClient: ClientContext?
-    private var recordingContext: ScreenContext?
     private var recordingScreenPreparation: ScreenPreparation?
+    /// セルフテストで録音・設定・認識・貼り付けを差し替える境界。
+    private var settingsLoaderForCheck: (() -> Settings)?
+    private var microphoneAuthorizedForCheck: Bool?
+    private var recorderStartForCheck: (() throws -> Void)?
+    private var recordingForCheck: (() -> Recorder.Recording?)?
+    private var recognitionForCheck: ((URL) throws -> Transcriber.Recognition)?
+    private var pasteForCheck: ((FormatResult, Bool, ((Date) -> Void)?) -> Bool)?
+    private var timingLogForCheck: ((String) -> Void)?
     private var targetApp: NSRunningApplication?
     private var blinkTimer: Timer?
     private var blinkOn = false
@@ -147,13 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         menu.autoenablesItems = false
         statusItem.menu = menu
-        progressPanel.onChange = { [weak self] display in
-            guard let self, let button = self.statusItem.button, !self.meeting.blocksRecording, self.state != .recording else { return }
-            if self.state == .idle && self.meeting.processingCount > 0 { self.updateStatusIcon(); return }
-            button.image = self.symbol(display.symbol, display.tooltip)
-            button.title = display.title
-            button.toolTip = display.tooltip
-        }
+        menuProgress.onChange = { [weak self] in self?.updateStatusIcon() }
         meeting.onRecordingFailure = { [weak self] message in
             guard let self else { return }
             self.setLastError(message)
@@ -167,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.setLastError(self.meeting.status, googleFailureKind: self.meeting.statusFailureKind)
                 Log.write(self.meeting.status)
             }
+            self.refreshMeetingAILink()
             self.updateStatusIcon()
         }
         meetWatchTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkMeetBridge() }
@@ -186,7 +130,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.textReplacementRunner.tick(busy: self.textReplacementBusyCheck)
         }
         updateStatusIcon()
-        restorePendingPolishes()
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(showJevSettings), name: Notification.Name("com.ishot.voice-input.show-jev"), object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(receiveSharedScreen(_:)), name: Notification.Name("com.ishot.voice-input.shared-screen"), object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(diagnoseScreenContext), name: Notification.Name("com.ishot.voice-input.context-diagnostic"), object: nil)
@@ -202,7 +145,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.beginRecording()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
                     let recording = self.recorder.stop()
-                    self.liveDictation?.cancel(); self.liveDictation = nil
                     self.state = .idle
                     print("GUI capture seconds=\(recording?.duration ?? 0)")
                     if let recording { try? FileManager.default.removeItem(at: recording.url) }
@@ -229,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 Log.write("権限が足りない: " + missing.map(\.title).joined(separator: "・"))
             }
         }
-        linkMonitor.onChange = { [weak self] old, new in self?.linkStatusChanged(from: old, to: new) }
+        linkMonitor.onChange = { [weak self] _, status in self?.linkStatusChanged(to: status) }
         linkMonitor.start()
     }
 
@@ -240,9 +182,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        termLearning.shutdown()
         textReplacementTimer?.invalidate()
         recorder.discard()
-        liveDictation?.cancel()
         // 未完了の録音は終了時に削除しない。変換完了時だけ片付ける。
         ResidentTranscriber.shutdown()
         hotKey.unregister()
@@ -260,35 +202,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let button = statusItem?.button else { return }
         if meeting.blocksRecording || (meeting.processingCount > 0 && state == .idle) {
             blinkTimer?.invalidate(); blinkTimer = nil
-            button.image = symbol(meeting.state == .recording ? "record.circle.fill" : "hourglass", meeting.status)
+            let connection = meetingAIConnectionNotice
+            let tooltip = [meeting.status, connection?.detail].compactMap { $0 }.joined(separator: "\n")
+            let activitySymbol = meeting.state == .recording ? "record.circle.fill" : "hourglass"
+            button.image = symbol(connection == nil ? activitySymbol : "exclamationmark.triangle.fill", tooltip)
             button.contentTintColor = meeting.state == .recording ? .systemRed : .systemOrange
-            button.title = meeting.elapsed; button.toolTip = meeting.status
+            button.title = meeting.elapsed
+            button.toolTip = tooltip
             return
         }
         switch state {
         case .idle:
             blinkTimer?.invalidate(); blinkTimer = nil
             button.title = ""
-            if linkFix != nil {
-                button.image = AILinkIcon.image()
-                button.contentTintColor = nil
-                button.toolTip = AILinkIcon.description + "。クリックしてログインしてください。"
+            let recordingWarning = lastError
+            if lastErrorGoogleFailureKind != .needsReconnect, let connection = meetingAIConnectionNotice {
+                button.image = symbol("exclamationmark.triangle.fill", connection.detail)
+                button.contentTintColor = .systemOrange
+                button.toolTip = connection.detail
                 return
             }
-            let recordingWarning = lastError ?? (settings.polishWithClaude ? linkMonitor.status.blockedMessage : nil)
             let warning = recordingWarning ?? textReplacementIssue
             button.image = symbol(warning == nil ? "mic" : "exclamationmark.circle", warning ?? "待機中")
             button.contentTintColor = warning == nil ? nil : .systemOrange
             button.toolTip = recordingWarning.map { "録音は停止しています。\n" + $0 } ?? textReplacementIssue ?? "音声入力・待機中"
         case .recording:
             button.contentTintColor = .systemRed
-            button.title = linkFix == nil ? "" : "!"
+            button.title = ""
+            button.toolTip = "録音中"
             startBlinking()
         case .processing:
             blinkTimer?.invalidate(); blinkTimer = nil
-            button.image = symbol("waveform", "変換中")
+            let display = menuProgress.recognition?.display()
+            let tooltip = display?.tooltip ?? "認識中"
+            button.image = symbol(display?.symbol ?? "waveform", tooltip)
+            button.toolTip = tooltip
             button.contentTintColor = .systemOrange
-            button.title = linkFix == nil ? "" : "!"
+            button.title = display?.title ?? "認識中"
         }
     }
 
@@ -325,19 +275,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         SettingsSnapshot(
             idle: state == .idle,
             useScreenContext: settings.useScreenContext,
-            shareScreenContext: settings.shareScreenContextWithClaude,
-            contextStatus: contextStatus,
+            contextStatus: settings.useScreenContext ? contextStatus : "オフ",
             hasClientFolder: !settings.selectedClientFolder.isEmpty,
             provider: settings.aiProvider,
-            providerTitles: AIProvider.allCases.map { $0.menuTitle + (Polisher.missingRequirement($0) == nil ? "" : "（" + Self.shortMissing($0) + "）") },
-            aiStatus: polishStatus.replacingOccurrences(of: "仕上げ: ", with: ""),
-            claudeKeyTitle: AnthropicAPI.hasKey ? "Claude APIキー: 設定済み…" : "Claude APIキーを設定…",
-            openAIKeyTitle: OpenAIAPI.hasKey ? "OpenAI APIキー: 設定済み…" : "OpenAI APIキーを設定…",
+            providerTitles: AIProvider.allCases.map(\.menuTitle),
+            aiStatus: meetingAIStatus,
+            claudeKeyTitle: !avoidKeychainForCheck && AnthropicAPI.hasKey ? "Claude APIキー: 設定済み…" : "Claude APIキーを設定…",
+            openAIKeyTitle: !avoidKeychainForCheck && OpenAIAPI.hasKey ? "OpenAI APIキー: 設定済み…" : "OpenAI APIキーを設定…",
             clientFolder: settings.selectedClientFolder.isEmpty ? "未選択" : settings.selectedClientFolder,
             clientStatus: clientStatus,
             meetingStatus: meeting.status,
-            googleTitle: MeetingGoogleDrive.shared.isAuthenticated ? "Google連携を変更…" : "Googleドライブを連携…",
+            googleTitle: googleDrive?.isAuthenticated == true ? "Google連携を変更…" : "Googleドライブを連携…",
             googleEnabled: !meeting.isBusy && state == .idle,
+            modelTitle: Settings.load(readOnly: true).dictationModelState.title,
             learnTerms: settings.learnTerms,
             syncTextReplacements: settings.syncTextReplacements,
             learnedTitle: "自動で足した語（\(LearnedTermsStore.shared.registered.count)件）…")
@@ -346,8 +296,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func performSettings(_ command: SettingsCommand) {
         switch command {
         case .toggleScreenContext: toggleContext()
-        case .toggleCloudContext: toggleCloudContext()
-        case .editStyle: openSettings()
         case .registerName: registerClientName()
         case .openTerms: openTerms()
         case .showPermissions: showPermissions(nil)
@@ -364,11 +312,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .openMeetingData: openMeetingData()
         case .toggleLearnTerms: settings.learnTerms.toggle(); settings.save()
         case .showLearnedTerms: showLearnedTerms()
+        case .openModelHelp: openModelHelp()
         case .toggleTextReplacements:
             settings.syncTextReplacements.toggle(); settings.save()
             if !settings.syncTextReplacements { textReplacementIssue = nil }
             updateStatusIcon()
         }
+    }
+
+    private func openModelHelp() {
+        NSWorkspace.shared.open(DictationModelState.helpURL)
+    }
+
+    @objc private func showModelGuide() {
+        guard state == .idle, !meeting.blocksRecording, Settings.load(readOnly: true).showsModelGuide else { return }
+        modelGuidePanel.show(
+            message: "聞き間違いの少ないモデル（large-v3、約1.1GB）を使えるようになりました。文字になるまでの時間は、今のモデルより長くなります。今のモデルのままでもお使いいただけます。",
+            actions: [
+                .init(title: "入れ方を開く") { [weak self] in
+                    self?.modelGuidePanel.close()
+                    self?.openModelHelp()
+                },
+                .init(title: "このまま使う") { [weak self] in
+                    guard let self else { return }
+                    var current = Settings.load(readOnly: true)
+                    current.modelGuideDismissed = true
+                    current.save()
+                    self.settings.modelGuideDismissed = true
+                    self.modelGuidePanel.close()
+                },
+            ])
     }
 
     private var learnedWindow: LearnedTermsWindowController?
@@ -389,14 +362,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
 
         // 知らせる必要があるときだけ、最上部に出す
-        var hasContext = false
-        if let fix = linkFix {
-            let presentation = Self.linkFixPresentation(fix, pendingKeySettings: pendingKeySettingsProvider != nil)
-            let login = plainItem(presentation.title, presentation.action, enabled: true)
-            login.toolTip = presentation.tooltip
-            menu.addItem(login)
-            hasContext = true
+        if let connection = meetingAIConnectionNotice {
+            let item = plainItem(connection.title, connection.action)
+            item.toolTip = connection.detail
+            menu.addItem(item)
         }
+        var hasContext = !menu.items.isEmpty
         if let line = headline {
             let item = plainItem(line.title, line.action, enabled: line.enabled)
             item.toolTip = line.detail
@@ -420,21 +391,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(historyMenuItem())
 
         menu.addItem(.separator())
-        for (title, ai, detail) in [("通常モード", true, "AIで漢字を補正します"), ("高速入力モード", false, "Mac内ですぐ変換します")] {
-            let mode = plainItem(title, #selector(selectInputMode(_:)), enabled: state == .idle)
-            mode.tag = ai ? 1 : 0
-            mode.state = settings.polishWithClaude == ai ? .on : .off
-            mode.toolTip = detail
-            menu.addItem(mode)
-        }
-
-        menu.addItem(.separator())
         menu.addItem(meetingMenuItem())
 
         menu.addItem(.separator())
         let preferences = plainItem("設定…", #selector(showPreferences))
         preferences.keyEquivalent = ","
         menu.addItem(preferences)
+        if Settings.load(readOnly: true).showsModelGuide {
+            menu.addItem(plainItem("より正確な音声認識モデルの案内…", #selector(showModelGuide),
+                                   enabled: state == .idle && !meeting.blocksRecording))
+        }
         let quit = plainItem("音声入力を終了", #selector(quit))
         quit.keyEquivalent = "q"
         menu.addItem(quit)
@@ -461,7 +427,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .recording:
             return ("録音中", nil, lastErrorGoogleFailureKind == .needsReconnect ? "録音中は再連携できません" : nil, false)
         case .processing:
-            return ("変換中", nil, lastErrorGoogleFailureKind == .needsReconnect ? "変換中は再連携できません" : nil, false)
+            return (menuProgress.recognition?.headline ?? "認識中", nil,
+                    lastErrorGoogleFailureKind == .needsReconnect ? "変換中は再連携できません" : nil, false)
         case .idle: break
         }
         if meeting.processingCount > 0 {
@@ -472,20 +439,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return ("⚠️ " + Self.shortLine(error), action,
                     canReconnect ? "クリックで再連携の画面を開きます" : "録音・会議の処理中は再連携できません", canReconnect)
         }
-        if settings.polishWithClaude, let blocked = linkMonitor.status.blockedMessage {
-            return ("⚠️ " + Self.shortLine(blocked), Self.aiReconnectAction(for: linkMonitor.status), blocked + "\n（クリックでAI設定を開きます）", true)
-        }
         if let lastError {
             return ("⚠️ " + Self.shortLine(lastError), #selector(copyLastError), lastError + "\n（クリックでコピー）", true)
         }
         let missing = Permissions.missingRequired
         if !missing.isEmpty { return ("⚠️ 権限が足りません: " + missing.map(\.title).joined(separator: "・"), #selector(showPermissions(_:)), nil, true) }
         if !hotKeyRegistered { return ("⚠️ ⌥Space を登録できていません", nil, nil, false) }
-        if settings.polishWithClaude, let requirement = Polisher.missingRequirement(settings.aiProvider) {
-            let text = requirement.errorDescription ?? ""
-            let action = Self.missingRequirementAction(requirement)
-            return ("⚠️ " + Self.shortLine(text), action, text + "\n（クリックでAI設定を開きます）", true)
-        }
         if let issue = textReplacementIssue { return ("⚠️ " + Self.shortLine(issue), #selector(retryTextReplacements), issue + "\n（クリックでもう一度試す）", true) }
         if !lastWarnings.isEmpty { return ("⚠️ 禁止語: " + lastWarnings.joined(separator: "・"), nil, nil, false) }
         return nil
@@ -504,24 +463,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private static func canReconnectGoogle(state: State, meetingBusy: Bool) -> Bool {
         state == .idle && !meetingBusy
-    }
-
-    private static func aiReconnectAction(for status: AILinkStatus) -> Selector {
-        switch status {
-        case .down(.login): return #selector(loginToAI)
-        case .down(.key(let keyProvider)):
-            return keyProvider == .openAIAPI ? #selector(showOpenAIKeySettings) : #selector(showAPIKeySettings)
-        case .blocked, .unknown, .connected:
-            return #selector(showPreferences)
-        }
-    }
-
-    private static func missingRequirementAction(_ requirement: Polisher.PolishError) -> Selector {
-        switch requirement {
-        case .openAIKeyMissing: return #selector(showOpenAIKeySettings)
-        case .cliMissing, .codexMissing: return #selector(showPreferences)
-        default: return #selector(showPreferences)
-        }
     }
 
     /// ワーカーからも呼ぶので、録音・会議の状態は必ずメインスレッドで読む。
@@ -641,15 +582,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pb.setString(lastError, forType: .string)
     }
 
-    @objc private func selectInputMode(_ sender: NSMenuItem) {
-        guard state == .idle else { return }
-        settings.polishWithClaude = sender.tag == 1
-        if !settings.polishWithClaude { pendingKeySettingsProvider = nil }
-        settings.save()
-        linkMonitor.checkNow()
-        polishStatus = settings.polishWithClaude ? "通常モード: AI補正が終わるまで待つ" : "高速入力モード: Mac内で変換"
-    }
-
     @objc private func copyPendingDraft() {
         guard let text = pendingDraft else { return }
         NSPasteboard.general.clearContents()
@@ -658,11 +590,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleContext() {
         settings.useScreenContext.toggle()
-        settings.save()
-    }
-
-    @objc private func toggleCloudContext() {
-        settings.shareScreenContextWithClaude.toggle()
+        contextStatus = "端末内のみ・次の録音開始時に取得"
         settings.save()
     }
 
@@ -727,7 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showAPIKeySettings() {
         let alert = NSAlert()
         alert.messageText = "Claude APIキー"
-        alert.informativeText = "Anthropic Console（console.anthropic.com）で発行したキー（sk-ant- で始まる）を貼り付けてください。キーを入れると、通常モードと会議の議事録はこのキーで Claude を使います（使った分だけ Anthropic から請求されます）。キーを入れない場合は、Claude Code の Max プランのログインを使います。"
+        alert.informativeText = "Anthropic Console（console.anthropic.com）で発行したキー（sk-ant- で始まる）を貼り付けてください。接続先が Claude のとき、会議の議事録と自動の語の確認にこのキーを使います（使った分だけ Anthropic から請求されます）。キーを入れない場合は、Claude Code の Max プランのログインを使います。"
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
         field.placeholderString = AnthropicAPI.hasKey ? "保存済み（変えるときだけ貼り付け）" : "sk-ant-..."
         alert.accessoryView = field
@@ -742,7 +670,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             do {
                 try AnthropicKeychain.store(key)
-                polishStatus = Self.readyStatus(for: settings.aiProvider)
+                polishStatus = nil
                 linkMonitor.noteKeyChanged()
                 Log.write("Claude APIキーを保存")
             } catch {
@@ -750,73 +678,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case .alertThirdButtonReturn:
             AnthropicKeychain.remove()
-            polishStatus = Self.readyStatus(for: settings.aiProvider)
+            polishStatus = nil
             linkMonitor.noteKeyChanged()
             Log.write("Claude APIキーを削除")
         default: break
         }
     }
 
-    /// 今の道で、次の変換で何を使うか（足りないものがあればそれ）を1行で出す。
-    static func readyStatus(for provider: AIProvider) -> String {
-        if let missing = Polisher.missingRequirement(provider) { return "仕上げ: ⚠️ \(provider.menuTitle) は " + shortMissing(provider, missing) }
-        switch provider {
-        case .claude: return AnthropicAPI.hasKey ? "仕上げ: APIキーで Claude を使う" : "仕上げ: 次の変換時にMaxログインを確認"
-        case .openAIAPI: return "仕上げ: OpenAI の APIキーを使う"
-        case .codexCLI: return "仕上げ: 次の変換時に Codex の ChatGPT ログインを確認"
-        }
-    }
-
-    static func shortMissing(_ provider: AIProvider, _ missing: Polisher.PolishError? = nil) -> String {
-        switch missing ?? Polisher.missingRequirement(provider) {
-        case .some(.cliMissing): return "APIキーも Claude Code も無し"
-        case .some(.openAIKeyMissing): return "APIキー未設定"
-        case .some(.codexMissing): return "codex 未インストール"
-        default: return "準備できていません"
-        }
-    }
-
-    /// 選んだものだけを使う。使えないときは別の会社の AI に切り替えず、足りないものを警告で出す。
     private func applyAIProvider(_ provider: AIProvider) {
         guard state == .idle, provider != settings.aiProvider else { return }
         settings.aiProvider = provider
         settings.save()
-        Log.write("AI の仕上げに使うもの: \(provider.rawValue)")
-        polishStatus = Self.readyStatus(for: provider)
+        Log.write("AI の接続先: \(provider.rawValue)")
+        polishStatus = nil
+        aiPanel.close()
+        loginPanelOpen = false
         linkMonitor.checkNow()
-        if let missing = Polisher.missingRequirement(provider) {
-            let alert = NSAlert()
-            alert.messageText = "\(provider.menuTitle) はまだ使えません"
-            alert.informativeText = (missing.errorDescription ?? "") + "\n選んだままにしています。準備ができるまで、通常モードの変換は AI 補正をせずに止まります（原文はクリップボードに残します）。"
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
-            return
-        }
-        guard provider == .codexCLI else { return }
-        polishStatus = "仕上げ: Codex の ChatGPT ログインを確認中"
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try Polisher.ensureSubscription(.codexCLI) }
-            DispatchQueue.main.async {
-                guard self.settings.aiProvider == .codexCLI else { return }
-                switch result {
-                case .success: self.polishStatus = "仕上げ: Codex CLI（ChatGPTログイン確認済み）"
-                case .failure(let error):
-                    self.polishStatus = "仕上げ: ⚠️ Codex CLI のログインを確認できません"
-                    let alert = NSAlert()
-                    alert.messageText = "Codex CLI を使えません"
-                    alert.informativeText = error.localizedDescription
-                    NSApp.activate(ignoringOtherApps: true)
-                    alert.runModal()
-                }
-            }
-        }
     }
 
     /// OpenAI の API キーもキーチェーンにだけ保存する（Claude のキーとは別の場所）。設定ファイル・ログには書かない。
     @objc private func showOpenAIKeySettings() {
         let alert = NSAlert()
         alert.messageText = "OpenAI APIキー"
-        alert.informativeText = "OpenAI の管理画面（platform.openai.com の API keys）で発行したキー（sk- で始まる）を貼り付けてください。「AI の仕上げに使うもの」で「OpenAI（APIキー）」を選んだときだけ使います（使った分だけ OpenAI から請求されます）。ChatGPT のプランで使うときはキーは不要で、「OpenAI（Codex CLI・ChatGPTログイン）」を選びます。"
+        alert.informativeText = "OpenAI の管理画面（platform.openai.com の API keys）で発行したキー（sk- で始まる）を貼り付けてください。接続先が「OpenAI（APIキー）」のとき、会議の議事録と自動の語の確認にこのキーを使います（使った分だけ OpenAI から請求されます）。ChatGPT のプランで使うときはキーは不要で、「OpenAI（Codex CLI・ChatGPTログイン）」を選びます。"
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
         field.placeholderString = OpenAIAPI.hasKey ? "保存済み（変えるときだけ貼り付け）" : "sk-..."
         alert.accessoryView = field
@@ -831,7 +715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             do {
                 try OpenAIKeychain.store(key)
-                polishStatus = Self.readyStatus(for: settings.aiProvider)
+                polishStatus = nil
                 linkMonitor.noteKeyChanged()
                 Log.write("OpenAI APIキーを保存")
             } catch {
@@ -839,31 +723,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case .alertThirdButtonReturn:
             OpenAIKeychain.remove()
-            polishStatus = Self.readyStatus(for: settings.aiProvider)
+            polishStatus = nil
             linkMonitor.noteKeyChanged()
             Log.write("OpenAI APIキーを削除")
         default: break
-        }
-    }
-
-    @objc private func openSettings() {
-        let alert = NSAlert()
-        alert.messageText = "仕上げの文体"
-        alert.informativeText = "例：チャットでは短く自然に。メールでは丁寧に。話した内容は追加しません。通常モードで Claude が仕上げるときに使います。"
-        let field = NSTextField(wrappingLabelWithString: "")
-        field.isEditable = true
-        field.isSelectable = true
-        field.isBordered = true
-        field.drawsBackground = true
-        field.frame = NSRect(x: 0, y: 0, width: 420, height: 90)
-        field.stringValue = settings.customPolishInstructions
-        alert.accessoryView = field
-        alert.addButton(withTitle: "保存")
-        alert.addButton(withTitle: "キャンセル")
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
-            settings.customPolishInstructions = String(field.stringValue.prefix(2000))
-            settings.save()
         }
     }
 
@@ -904,15 +767,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func beginRecording() {
         guard !meeting.blocksRecording else { return }
         recordingCue.cancelStart()
-        settings = Settings.load()
-        progressPanel.reset()
-        aiPanel.close()
-        recordingContext = nil
+        settings = settingsLoaderForCheck?() ?? Settings.load()
+        menuProgress.reset()
+        recoveryNoticePanel.close()
         recordingClient = nil
         setLastError(nil)
         lastWarnings = []
 
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        let microphoneAuthorized = microphoneAuthorizedForCheck
+            ?? (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+        guard microphoneAuthorized else {
             Permissions.requestMicrophone { granted in
                 if granted { self.beginRecording() } else { self.showPermissions(nil) }
             }
@@ -922,17 +786,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 貼り付け先は「録音を始めたとき最前面だったアプリ」。途中で切り替えても戻せる。
         targetApp = pendingTargetOverride ?? NSWorkspace.shared.frontmostApplication
         pendingTargetOverride = nil
-        recordingPreparation = ReferencePreparation(folder: settings.selectedClientFolder, cachedOnly: !settings.polishWithClaude)
-        clientStatus = settings.selectedClientFolder.isEmpty ? "顧客資料: 未選択" : "顧客辞書: 準備中"
-        if settings.polishWithClaude {
-            DispatchQueue.global(qos: .userInitiated).async { Polisher.prepareAuthentication() }
-        }
+        let clientFolder = settings.selectedClientFolder
+        recordingClient = clientFolder.isEmpty ? nil : ClientDictionary.cached(folder: clientFolder)
+        clientStatus = clientFolder.isEmpty ? "顧客資料: 未選択" : (recordingClient?.status ?? "顧客辞書: キャッシュなし")
+        prepareSelectedDictionary()
         recordingScreenPreparation = settings.useScreenContext ? ScreenPreparation(app: targetApp) : nil
-        contextStatus = settings.useScreenContext ? "画面参照: 録音と並行して取得中" : "画面参照: オフ"
-        Log.write("入力モード: \(settings.polishWithClaude ? "通常（AI校正あり）" : "高速（AI校正なし）") Jev=\(settings.jev.dictation)")
-        let live = LiveDictation(settings: settings, preparation: recordingPreparation, context: recordingContext, screenPreparation: recordingScreenPreparation)
-        liveDictation = live
-        recorder.onSamples = { [weak live] samples in live?.append(samples) }
+        contextStatus = settings.useScreenContext ? "端末内のみ・画面の文字を取得中" : "オフ"
         recorder.onReady = { [weak self] in
             guard let self, self.state == .recording else { return }
             self.recordingCue.playStart(self.settings.startSound) { [weak self] in
@@ -948,27 +807,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             self.recorder.discard()
-            self.liveDictation?.cancel(); self.liveDictation = nil
-            self.recorder.onSamples = nil
-            self.recordingContext = nil
             self.setLastError(message); self.state = .idle; self.restoreDictationState()
             Log.write(message)
         }
         do {
-            try recorder.start()
+            if let recorderStartForCheck { try recorderStartForCheck() }
+            else { try recorder.start() }
             state = .recording
-            linkMonitor.clearPolishBlock()
-            linkNoticeShown = false
-            if linkFix != nil { showLinkNotice() }
-            if settings.polishWithClaude { linkMonitor.checkIfStale(olderThan: 10) }
             // 録音が始まったことを耳でも分かるようにする。切り忘れ防止のアイコン点滅と対にする。
             // The cue is emitted by onReady after the capture worker supplies audio.
         } catch {
-            recordingContext = nil
             recordingClient = nil
             setLastError(error.localizedDescription)
             recorder.discard()
-            liveDictation?.cancel(); liveDictation = nil; recorder.onSamples = nil
             Log.write("録音を開始できない: \(error.localizedDescription)")
             state = .idle
             restoreDictationState()
@@ -976,39 +827,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func restoreDictationState() {
-        guard state != .recording else { return }
-        state = dictationQueue.pendingCount > 0 ? .processing : .idle
-        if dictationQueue.pendingCount > 0 {
-            progressPanel.begin(destination: "履歴へ保存（残り\(dictationQueue.pendingCount)件）")
+        if let job = queuedRecognition.keys.min(), var recognition = queuedRecognition[job] {
+            if !dictationQueue.mayAutoPaste(job) {
+                recognition.destination = "履歴へ保存（残り\(dictationQueue.pendingCount)件）"
+            }
+            state = .processing
+            menuProgress.begin(recognition)
+        } else {
+            menuProgress.reset()
+            state = .idle
         }
     }
 
-    private func endRecording() {
-        recordingCue.cancelStart()
-        guard let recording = recorder.stop() else { state = .idle; restoreDictationState(); return }
-        let live = liveDictation
-        liveDictation = nil
+    private func enqueueDictation(duration: TimeInterval?, destination: String?, started: Date = Date()) -> Int {
         let job = dictationQueue.enqueue()
-        recorder.onSamples = nil
-        state = .processing
+        let recognition = MenuProgress.Recognition(duration: duration, destination: destination ?? "入力先", started: started)
+        queuedRecognition[job] = recognition
+        restoreDictationState()
+        return job
+    }
+
+    private func endRecording() {
+        let stoppedAt = Date()
+        recordingCue.cancelStart()
+        guard let recording = recordingForCheck?() ?? recorder.stop() else {
+            state = .idle
+            restoreDictationState()
+            return
+        }
+        let job = enqueueDictation(duration: recording.duration, destination: targetApp?.localizedName, started: stoppedAt)
         play(settings.stopSound)
-        progressPanel.begin(destination: targetApp?.localizedName ?? "入力先")
 
         let settings = self.settings
         let target = targetApp
-        let preparation = recordingPreparation
-        recordingPreparation = nil
+        let client = recordingClient
         recordingClient = nil
-        let aliases = settings.clientNameAliases[settings.selectedClientFolder] ?? [:]
         let screenPreparation = recordingScreenPreparation
         recordingScreenPreparation = nil
-        let initialContext = recordingContext
-        recordingContext = nil
         work.async { [weak self] in
             guard let self else { return }
-            let context = screenPreparation?.wait() ?? initialContext
+            let context = screenPreparation?.wait()
             DispatchQueue.main.async {
-                self.contextStatus = context.map { "画面参照: \($0.focusedText.count)文字（\(settings.shareScreenContextWithClaude ? "AI校正へ送信" : "端末内のみ")）" } ?? "画面参照: テキスト取得なし"
+                self.contextStatus = context.map { "端末内のみ・\($0.focusedText.count)文字を取得" }
+                    ?? "端末内のみ・画面の文字を取得できませんでした"
             }
             var completedSuccessfully = false
             var savedForRecovery = false
@@ -1017,7 +878,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             func saveForRecovery() {
                 guard !savedForRecovery else { return }
                 savedForRecovery = true
-                let recovery = Paths.root.appendingPathComponent("recovery", isDirectory: true)
+                let recovery = self.recoveryFolder
                 do {
                     try FileManager.default.createDirectory(at: recovery, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                     let destination = recovery.appendingPathComponent(recording.url.lastPathComponent)
@@ -1027,11 +888,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } catch { Log.write("復旧用音声の移動に失敗: 元ファイルを保持") }
             }
             defer {
-                live?.cancel()
-                DispatchQueue.main.async {
-                    if let live, self.liveDictation === live { self.liveDictation = nil }
-
-                }
                 if completedSuccessfully && !settings.keepAudioForDebug {
                     try? FileManager.default.removeItem(at: recording.url)
                 } else if !completedSuccessfully {
@@ -1040,131 +896,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
-            if recording.tooShort {
-                notWorthRetrying = true
-                self.finish(nil, warning: "短すぎて拾えませんでした（\(String(format: "%.1f", recording.duration))秒）", target: target, job: job)
-                return
-            }
-            if recording.looksSilent {
-                notWorthRetrying = true
-                self.finish(nil, warning: String(format: "音が入っていません（peak %.3f / rms %.4f）。入力デバイスと距離を確認してください。",
-                                                 recording.peak, recording.rms), target: target, job: job)
-                return
-            }
-            guard let whisper = settings.resolvedWhisper else {
-                self.finish(nil, warning: Transcriber.TranscribeError.whisperMissing.localizedDescription, target: target, job: job)
+            let audioMetrics = DictationPipeline.AudioMetrics(recording: recording)
+            if let rejection = DictationPipeline.audioRejection(metrics: audioMetrics) {
+                guard case .noPaste(let reason, let noRetry, _, _) = rejection else { return }
+                notWorthRetrying = noRetry
+                self.finish(nil, warning: reason, target: target, job: job)
                 return
             }
 
-            let client = preparation?.wait()
-            if settings.polishWithClaude && !settings.selectedClientFolder.isEmpty && (client == nil || client!.unavailable || client!.referenceText.isEmpty) {
-                self.finish(nil, warning: "顧客辞書を準備できませんでした。資料を確認してください。未補正文は貼り付けません。", target: target, job: job)
+            let clientMessage = client?.status ?? (settings.selectedClientFolder.isEmpty ? "顧客資料: 未選択" : "顧客辞書: 今回は未使用")
+            DispatchQueue.main.async { self.clientStatus = clientMessage }
+            let pipeline = DictationPipeline.production(settings: settings, screen: context, client: client)
+            let processed = pipeline.run(
+                audio: recording.url,
+                metrics: audioMetrics,
+                recognize: recognitionForCheck ?? pipeline.recognize
+            )
+            let paste: DictationPipeline.PasteResult
+            switch processed {
+            case .paste(let value):
+                paste = value
+            case .noPaste(let reason, let noRetry, let recognized, _):
+                notWorthRetrying = noRetry
+                if let recognized, !recognized.isEmpty { Log.write("認識結果を貼り付けずに終了: \(reason)") }
+                self.finish(nil, warning: reason, target: target, job: job)
                 return
             }
-            DispatchQueue.main.async { self.clientStatus = client?.status ?? "顧客資料: 未選択" }
-            let dictionary = TermDictionary.loadForDictation()
-            let terms = dictionary.merged
-            let transcriber = Transcriber(whisperPath: whisper,
-                                          modelPath: settings.resolvedModel,
-                                          language: settings.language,
-                                          initialPrompt: HintPrompt.make(terms: dictionary.manual, learned: dictionary.learned,
-                                                                         screen: context, client: client, aliases: aliases),
-                                          fastMode: !settings.polishWithClaude, useMLX: settings.mlxForDictation)
-            let whisperText: String
-            do {
-                if let live {
-                    do { whisperText = try live.finish() }
-                    catch {
-                        Log.write("録音中文字起こしを再確認: 全音声で再変換")
-                        whisperText = try transcriber.transcribe(recording.url)
-                    }
-                } else { whisperText = try transcriber.transcribe(recording.url) }
-            } catch {
-                self.finish(nil, warning: error.localizedDescription, target: target, job: job)
-                return
-            }
-            guard !whisperText.isEmpty else {
-                notWorthRetrying = true
-                self.finish(nil, warning: "文字が取れませんでした。", target: target, job: job)
-                return
-            }
-            // プロンプトのラベル語の漏れと、先頭・末尾に付いた決まり文句を外す
-            let raw = Hallucination.clean(whisperText)
-            if raw != whisperText.trimmingCharacters(in: .whitespacesAndNewlines) {
-                Log.write("決まり文句・プロンプトの漏れを外した（\(whisperText.count)字→\(raw.count)字）")
-            }
-            // 小さい音のときに whisper が出す決まり文句を、そのまま貼らない
-            if raw.isEmpty || Hallucination.isOnly(raw) {
-                Log.write("決まり文句だけだったので捨てた: \(whisperText)")
-                notWorthRetrying = true
-                self.finish(nil, warning: "音声を拾えませんでした。もう少し近くで話してください。", target: target, job: job)
-                return
-            }
-
-            let formatter = Formatter(terms: terms,
-                                      forbiddenWords: StyleWords.load(from: settings.styleWordsPath),
-                                      dropSelfCorrections: settings.dropSelfCorrections,
-                                      spaceAroundLatin: settings.spaceAroundLatin,
-                                      trimTrailingPeriod: settings.trimTrailingPeriod)
-            var result = formatter.format(raw)
+            let result = paste.formatted
             let draft = result.text
             DispatchQueue.main.async { self.pendingDraft = draft }
-            let polishJob = PolishJob(text: draft, model: settings.polishModel, effort: settings.polishEffort,
-                                      context: settings.shareScreenContextWithClaude ? context : nil, client: client, aliases: aliases,
-                                      instructions: settings.customPolishInstructions, jevSettings: settings.jev)
 
-            if settings.polishWithClaude {
-                do {
-                    DispatchQueue.main.async { self.progressPanel.update("AIで補正中", detail: "画面と顧客辞書を参照しています。") }
-                    let progress: (Int, Int) -> Void = { done, total in
-                        DispatchQueue.main.async { self.progressPanel.update("AIで補正中", detail: "補正済み \(done)／\(total)文。全文の完了を待っています。") }
-                    }
-                    let status: (String) -> Void = { message in
-                        DispatchQueue.main.async { self.progressPanel.update(message, detail: "認証を確かめ直して、失敗した文だけ再試行しています。") }
-                    }
-                    let polished: String
-                    if let live { polished = try live.polish(result.text, client: client, status: status, progress: progress) }
-                    else {
-                        polished = try polishJob.run(status: status, progress: progress)
-                    }
-                    if !polished.isEmpty {
-                        // 置き換わった語の組だけを数える（文章は保存しない）。画面は録音開始時のもの。
-                        if settings.learnTerms {
-                            LearnedTermsStore.shared.record(before: draft, after: polished, raw: raw, screen: context,
-                                                            client: client, manual: dictionary.manual)
-                        }
-                        result.text = polished
-                    }
-                    let via = settings.aiProvider.shortName
-                    let detail: String
-                    switch settings.aiProvider {
-                    case .claude: detail = settings.polishModel.contains("haiku") ? "Haiku／思考量指定なし" : "\(settings.polishModel) / \(settings.polishEffort)"
-                    case .openAIAPI, .codexCLI: detail = "\(settings.openAIModel) / \(settings.openAIEffort)"
-                    }
-                    DispatchQueue.main.async { self.polishStatus = "仕上げ: \(via)（\(detail)）" }
-                } catch {
-                    saveForRecovery()   // 失敗の窓に「前回の録音」を正しく出すため、窓より先に移す
-                    self.reportPolishFailure(error, failed: FailedPolish(result: result, job: polishJob, target: target,
-                                                                         recordingName: recording.url.lastPathComponent, keepAudio: settings.keepAudioForDebug,
-                                                                         clientFolder: settings.selectedClientFolder), job: job)
-                    return
-                }
-            }
-
-            Log.write("整形 \(raw.count)文字 → \(result.text.count)文字")
-            // 話した内容はログに残さない。辞書に足す当て字を拾いたいときだけ、
-            // settings.json の keepAudioForDebug を true にして中身も出す。
-            if settings.keepAudioForDebug {
-                Log.write("  生: \(raw)")
-                Log.write("  後: \(result.text.replacingOccurrences(of: "\n", with: " / "))")
-            }
+            Log.write("整形 \(paste.recognized.count)文字 → \(result.text.count)文字")
             guard !Transcriber.hasRunawayRepetition(result.text) else {
                 self.finish(nil, warning: "異常な反復を検出したため貼り付けを止めました。録音はMacの復旧用フォルダに保持します。", target: target, job: job)
                 return
             }
-            completedSuccessfully = true
-            self.noteDictationSucceeded(usedAI: settings.polishWithClaude, provider: settings.aiProvider)
-            self.finish(result, warning: nil, target: target, job: job)
+            let delivered = self.finish(result, warning: nil, target: target, job: job, onPasteSent: { sentAt in
+                if let message = DictationTimingLog.message(
+                    stoppedAt: stoppedAt,
+                    pasteSentAt: sentAt,
+                    recordingDuration: recording.duration,
+                    recognitionDuration: paste.recognitionSeconds
+                ) {
+                    (self.timingLogForCheck ?? Log.write)(message)
+                }
+            })
+            completedSuccessfully = delivered
+            if delivered { self.termLearning.enqueue(paste, settings: settings) }
         }
     }
 
@@ -1177,7 +955,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// requireFrontmost: 元のアプリが前面に無ければ、前面を奪わずクリップボードへ入れる（やり直しのとき）。
     /// 文章を渡せたら true（貼り付けか、クリップボードと履歴への保存）。
     @discardableResult
-    private func finish(_ result: FormatResult?, warning: String?, target: NSRunningApplication?, job: Int, requireFrontmost: Bool = false) -> Bool {
+    private func finish(
+        _ result: FormatResult?,
+        warning: String?,
+        target: NSRunningApplication?,
+        job: Int,
+        requireFrontmost: Bool = false,
+        onPasteSent: ((Date) -> Void)? = nil
+    ) -> Bool {
+        if warning == nil, let result, let pasteForCheck {
+            return pasteForCheck(result, requireFrontmost, onPasteSent)
+        }
+
         // Keep delivery in recording order, including the asynchronous paste callback.
         let delivered = DispatchSemaphore(value: 0)
         var succeeded = false
@@ -1185,11 +974,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let complete: (String?) -> Void = { error in
                 succeeded = error == nil && warning == nil && result != nil
                 self.dictationQueue.complete(job)
+                self.queuedRecognition.removeValue(forKey: job)
                 if let error { self.setLastError(error); Log.write("変換結果: " + error) }
-                if self.state != .recording {
-                    self.progressPanel.reset()
-                    self.restoreDictationState()
-                }
+                if self.state != .recording { self.restoreDictationState() }
                 delivered.signal()
             }
             if let warning { complete(warning); return }
@@ -1205,29 +992,206 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSPasteboard.general.setString(result.text, forType: .string)
                 Log.write("元のアプリが前面に無いのでクリップボードへ保存")
                 complete(nil)
-                self.aiPanel.show(message: "元のアプリが前面に無いのでクリップボードへ入れました。⌘Vで貼り付けてください。",
-                                  actions: [.init(title: "閉じる") { [weak self] in self?.aiPanel.close() }])
+                self.recoveryNoticePanel.show(
+                    message: "元のアプリが前面に無いのでクリップボードへ入れました。⌘Vで貼り付けてください。",
+                    actions: [.init(title: "閉じる") { [weak self] in self?.recoveryNoticePanel.close() }]
+                )
                 return
             }
             guard self.dictationQueue.mayAutoPaste(job), self.state != .recording,
                   !self.meeting.blocksRecording else {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(result.text, forType: .string)
+                guard NSPasteboard.general.setString(result.text, forType: .string) else {
+                    complete(Inserter.InsertError.clipboardWriteFailed.localizedDescription)
+                    return
+                }
                 Log.write("次の録音を優先: 変換結果をクリップボードと履歴へ保存")
                 complete(nil)
                 return
             }
             Inserter.insert(result.text, into: target, shouldPaste: {
                 self.dictationQueue.mayAutoPaste(job) && self.state != .recording && !self.meeting.blocksRecording
+            }, onPasteSent: { sentAt in
+                onPasteSent?(sentAt)
             }) { error in complete(error?.localizedDescription) }
         }
         delivered.wait()
         return succeeded
     }
 
+    static func runDictationRouteTests() -> Bool {
+        var passed = true
+        func check(_ name: String, _ good: Bool) {
+            print((good ? "✅ " : "❌ ") + name)
+            passed = passed && good
+        }
+
+        let previousLogSetting = Log.testSkipsFile
+        let previousSettingsReadOnly = Self.settingsReadOnlyForChecks
+        Self.settingsReadOnlyForChecks = true
+        Log.testSkipsFile = true
+        defer {
+            Log.testSkipsFile = previousLogSetting
+            Self.settingsReadOnlyForChecks = previousSettingsReadOnly
+        }
+
+        let fileManager = FileManager.default
+        let folder = fileManager.temporaryDirectory
+            .appendingPathComponent("voice-input-dictation-route-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            check("通常入力・やり直しのテスト用フォルダ", false)
+            return false
+        }
+        defer { try? fileManager.removeItem(at: folder) }
+
+        func makeSettings(learnTerms: Bool) -> Settings {
+            var value = Settings()
+            value.learnTerms = learnTerms
+            value.aiProvider = .claude
+            value.useScreenContext = false
+            value.styleWordsPath = "/dev/null"
+            value.startSound = ""
+            value.stopSound = ""
+            return value
+        }
+
+        func writeSampleWav(to url: URL) throws {
+            let sampleRate = 16_000.0
+            let audioSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            let file = try AVAudioFile(
+                forWriting: url,
+                settings: audioSettings,
+                commonFormat: .pcmFormatFloat32,
+                interleaved: false
+            )
+            let frames = AVAudioFrameCount(sampleRate)
+            let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames)!
+            buffer.frameLength = frames
+            guard let channel = buffer.floatChannelData?[0] else {
+                throw NSError(domain: "VoiceInput.DictationRouteTests", code: 1)
+            }
+            for frame in 0..<Int(frames) { channel[frame] = 0.1 }
+            try file.write(from: buffer)
+        }
+
+        func runCase(_ name: String, redo: Bool = false, learnTerms: Bool = true,
+                     delivered: Bool = true, silent: Bool = false) {
+            let audio = folder.appendingPathComponent("rec-\(UUID().uuidString).wav")
+            do { try writeSampleWav(to: audio) }
+            catch {
+                check("\(name): テスト音声", false)
+                return
+            }
+
+            let app = AppDelegate()
+            app.meeting.suspendBackgroundRetry()
+            app.recoveryFolder = folder.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            app.ignoreRecoveryResolution = true
+            app.settingsLoaderForCheck = { makeSettings(learnTerms: learnTerms) }
+            var recognitionCalls = 0
+            app.recognitionForCheck = { _ in
+                recognitionCalls += 1
+                return Transcriber.Recognition(text: "差し替え認識の文です。", method: .cli)
+            }
+            var pasted: [String] = []
+            var timingMessages: [String] = []
+            var requested: [String] = []
+            var beforePaste = false
+            var frontmostRequirement: Bool?
+            let store = LearnedTermsStore(url: app.recoveryFolder.appendingPathComponent("learned-terms.json"))
+            app.termLearning = TermLearning(store: store, polish: { _, text, _, _ in
+                beforePaste = pasted.isEmpty
+                requested.append(text)
+                return text
+            })
+            app.pasteForCheck = { result, requireFrontmost, onPasteSent in
+                pasted.append(result.text)
+                frontmostRequirement = requireFrontmost
+                if delivered { onPasteSent?(Date()) }
+                return delivered
+            }
+            app.timingLogForCheck = { timingMessages.append($0) }
+
+            if redo {
+                let recoveryAudio = app.recoveryFolder.appendingPathComponent(audio.lastPathComponent)
+                do {
+                    try fileManager.createDirectory(at: app.recoveryFolder, withIntermediateDirectories: true)
+                    try fileManager.moveItem(at: audio, to: recoveryAudio)
+                } catch {
+                    check("\(name): 復旧音声", false)
+                    return
+                }
+                app.redoLatestRecording()
+            } else {
+                app.microphoneAuthorizedForCheck = true
+                app.recorderStartForCheck = {}
+                app.recordingForCheck = {
+                    if !silent { Thread.sleep(forTimeInterval: 0.35) }
+                    return Recorder.Recording(url: audio, duration: 1, peak: silent ? 0 : 0.1, rms: silent ? 0 : 0.05)
+                }
+                app.beginRecording()
+                guard app.state == .recording else {
+                    check("\(name): 録音開始", false)
+                    return
+                }
+                check("通常録音中のメニューは「録音中」", app.headline?.title == "録音中")
+                app.endRecording()
+            }
+            check("\(name): 認識中のメニューに録音の長さを表示",
+                  app.headline?.title == "認識中（1秒の録音）")
+
+            let workFinished = DispatchSemaphore(value: 0)
+            app.work.async { workFinished.signal() }
+            let deadline = Date().addingTimeInterval(5)
+            var finished = workFinished.wait(timeout: .now()) == .success
+            while !finished && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                finished = workFinished.wait(timeout: .now()) == .success
+            }
+            guard finished else {
+                check("\(name): 録音処理が完了", false)
+                return
+            }
+            app.termLearning.waitUntilIdle()
+
+            check("\(name): 認識と貼り付けの回数", recognitionCalls == (silent ? 0 : 1)
+                  && pasted.count == (silent ? 0 : 1))
+            if !silent {
+                check("\(name): 貼り付け先の条件を維持",
+                      frontmostRequirement == redo && pasted.first?.isEmpty == false)
+            }
+            let expected = !redo && delivered && learnTerms && !silent ? pasted : []
+            check("\(name): 学習の送信回数と本文", requested == expected && !beforePaste)
+            if !redo && delivered && !silent {
+                let elapsedText = timingMessages.first?
+                    .components(separatedBy: " ").dropFirst().first?
+                    .components(separatedBy: "秒").first
+                check("停止処理の待ち時間を記録値に含める",
+                      timingMessages.count == 1 && (Double(elapsedText ?? "") ?? 0) >= 0.30)
+            }
+        }
+
+        runCase("通常録音の貼り付け成功後")
+        runCase("貼り付け失敗時", delivered: false)
+        runCase("無音時", silent: true)
+        runCase("前回の録音からやり直す", redo: true)
+        runCase("自動の語がオフ", learnTerms: false)
+        return passed
+    }
+
 }
 
-// MARK: - AI 補正の失敗からの立て直し
+// MARK: - 録音のやり直しと AI 接続
 extension AppDelegate {
     private static let resolvedThroughKey = "recoveryResolvedThrough"
     private static let handledNamesKey = "recoveryHandledNames"
@@ -1244,6 +1208,7 @@ extension AppDelegate {
 
     /// 1つの録音だけを扱い終えた印にする。ほかの録音の解決には影響させない。
     private func markRecordingHandled(_ name: String) {
+        guard !ignoreRecoveryResolution else { return }
         var names = handledRecordings
         names.insert(name)
         UserDefaults.standard.set(Array(names), forKey: Self.handledNamesKey)
@@ -1255,31 +1220,6 @@ extension AppDelegate {
                                    handled: ignoreRecoveryResolution ? [] : handledRecordings)
     }
 
-    private func restorePendingPolishes() {
-        failedPolishes = pendingStore.loadAll().map(FailedPolish.init(restoring:))
-        if !failedPolishes.isEmpty { Log.write("未解決の文章を読み戻した: \(failedPolishes.count)件") }
-    }
-
-    /// 通常の録音の完了。前の失敗の文章と録音は解決扱いにしない。
-    private func noteDictationSucceeded(usedAI: Bool, provider: AIProvider) {
-        guard usedAI else { return }
-        let report = { self.linkMonitor.reportPolish(nil, provider: provider) }
-        if Thread.isMainThread { report() } else { DispatchQueue.main.async(execute: report) }
-    }
-
-    private func rememberFailure(_ failed: FailedPolish) {
-        failedPolishes.removeAll { $0.id == failed.id }
-        failedPolishes.append(failed)
-        failedPolishes.sort { $0.createdAt > $1.createdAt }
-    }
-
-    /// やり直しか貼り付けが済んだ文章を、未解決の扱いから外す。
-    private func resolvePolish(_ failed: FailedPolish) {
-        pendingStore.remove(id: failed.id)
-        removeRecovered(failed.recordingName, keepAudio: failed.keepAudio)
-        DispatchQueue.main.async { self.failedPolishes.removeAll { $0.id == failed.id } }
-    }
-
     private func recoveryTitle(_ recovery: (url: URL, date: Date)) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ja_JP")
@@ -1287,218 +1227,91 @@ extension AppDelegate {
         return "前回の録音からやり直す（\(formatter.string(from: recovery.date))）"
     }
 
-    /// 失敗の対応が要るときだけ項目を足す。足したら true。
     private func addRecoveryMenu(to menu: NSMenu) -> Bool {
-        var added = false
-        func add(_ title: String, _ action: Selector) {
-            menu.addItem(plainItem(title, action, enabled: state == .idle))
-            added = true
-        }
-        if failedPolish != nil {
-            let others = failedPolishes.count > 1 ? "（新しい文章から・全\(failedPolishes.count)件）" : ""
-            add("AI補正をやり直す" + others, #selector(redoPolish))
-            add("未補正のまま貼り付け" + others, #selector(pasteUnpolished))
-        }
-        if aiNeedsReconnect { add("AIに再接続", #selector(reconnectAI)) }
-        if let recovery = latestRecovery { add(recoveryTitle(recovery), #selector(redoLatestRecording)) }
-        return added
+        guard let recovery = latestRecovery else { return false }
+        menu.addItem(plainItem(recoveryTitle(recovery), #selector(redoLatestRecording), enabled: state == .idle))
+        return true
     }
 
-    /// 接続に問題が残っているあいだだけ true。接続できた・補正できた時点で polishStatus が上書きされて false に戻る。
-    private var aiNeedsReconnect: Bool {
-        guard linkFix == nil, linkMonitor.status != .connected else { return false }
-        return failedPolish != nil || (settings.polishWithClaude && (polishStatus.contains("⚠️") || polishStatus.contains("失敗")))
+    private var shouldShowAIWarnings: Bool {
+        let busy = meetingActivityForCheck?.isBusy ?? meeting.isBusy
+        let status = meetingActivityForCheck?.status ?? meeting.status
+        return busy || status.hasPrefix("要確認:")
     }
 
-    /// 通常モードで連携が切れているときだけ値がある。
-    private var currentKeySettingsLinkStatus: AILinkStatus { keySettingsStatusOverride ?? linkMonitor.status }
-    private var linkFix: AILinkFix? { settings.polishWithClaude ? currentKeySettingsLinkStatus.fix : nil }
+    private var activeMeetingAIProvider: AIProvider? {
+        shouldShowAIWarnings ? settings.aiProvider : nil
+    }
 
-    private static func linkFixPresentation(_ fix: AILinkFix, pendingKeySettings: Bool) -> (title: String, action: Selector, tooltip: String) {
-        switch fix {
-        case .login(let tool, _, _): return ("AIにログイン…", #selector(loginToAI), "\(tool) のログインが切れています。押すとターミナルでログインを開きます。")
-        case .key:
-            let queued = pendingKeySettings ? "録音が終わったら開きます。" : ""
-            return ("AIのキーを設定…", #selector(loginToAI), "APIキーが無いか、無効です。押すとキーの設定を開きます。\(queued)")
+    private func refreshMeetingAILink() {
+        let context = (meetingActivityForCheck?.state ?? meeting.state, shouldShowAIWarnings)
+        // 録音中の経過通知では状態が変わらないので、認証確認は繰り返さない。
+        if let lastMeetingAIContext, lastMeetingAIContext == context { return }
+        lastMeetingAIContext = context
+        if !shouldShowAIWarnings {
+            polishStatus = nil
+            aiPanel.close()
+            loginPanelOpen = false
+        }
+        linkMonitor.checkNow()
+    }
+
+    private var meetingAIStatus: String? {
+        guard shouldShowAIWarnings else { return nil }
+        if let polishStatus { return polishStatus }
+        if let notice = meetingAIConnectionNotice { return notice.detail }
+        return linkMonitor.status == .connected ? "会議用AIに接続済み" : "会議用AIの接続を確認中"
+    }
+
+    /// 会議の議事録・校正に使うAIの接続を案内する。
+    private var meetingAIConnectionNotice: (title: String, action: Selector, detail: String)? {
+        guard shouldShowAIWarnings else { return nil }
+        let status = linkMonitor.status
+        switch status {
+        case .down(.login(let tool, _, _)):
+            return ("AIにログイン…", #selector(repairMeetingAILink),
+                    "会議の議事録に使う \(tool) のログインが必要です。")
+        case .down(.key(let provider)):
+            return ("会議用AIのAPIキーを設定…", #selector(repairMeetingAILink),
+                    "会議の議事録に使う \(provider.shortName) のAPIキーを確認してください。")
+        case .blocked(let reason, _):
+            return ("⚠️ 会議用AI: " + Self.shortLine(reason), #selector(showPreferences), reason)
+        case .unknown, .connected:
+            return nil
         }
     }
 
-    @objc private func loginToAI() {
-        guard let fix = linkFix else { return }
+    @objc private func repairMeetingAILink() {
+        guard shouldShowAIWarnings, let fix = linkMonitor.status.fix else { return }
         switch fix {
         case .login(let tool, let executable, let arguments):
-            linkMonitor.noteLoginOpened()
             openLogin(tool: tool, executable: executable, arguments: arguments)
         case .key(let provider):
-            switch Self.keySettingsAction(state: state, hasPending: pendingKeySettingsProvider != nil) {
-            case .openNow:
-                pendingKeySettingsProvider = nil
-                showKeySettings(for: provider)
-            case .queue:
-                pendingKeySettingsProvider = provider
-                showPendingKeySettingsNotice()
-            case .alreadyQueued:
-                showPendingKeySettingsNotice()
-            }
+            showAIKeySettings(for: provider)
         }
     }
 
-    private func showKeySettings(for provider: AIProvider) {
-        if let keySettingsOpenerForCheck { keySettingsOpenerForCheck(provider); return }
-        // 設定画面は NSAlert.runModal() を使う。録音中に開くとメインランループへ割り込み、
-        // 録音完了・貼り付け先のフォーカス復元と競合するため、待機状態まで開かない。
-        if provider == .claude { showAPIKeySettings() } else { showOpenAIKeySettings() }
-    }
-
-    private func schedulePendingKeySettingsIfNeeded() {
-        guard Self.shouldSchedulePendingKeySettings(state: state, provider: pendingKeySettingsProvider,
-                                                    activeProvider: settings.aiProvider, polishEnabled: settings.polishWithClaude,
-                                                    status: currentKeySettingsLinkStatus) else {
-            if !settings.polishWithClaude { pendingKeySettingsProvider = nil }
-            return
-        }
-        enqueueKeySettingsOpen { [weak self] in
-            guard let self,
-                  Self.shouldSchedulePendingKeySettings(state: self.state, provider: self.pendingKeySettingsProvider,
-                                                        activeProvider: self.settings.aiProvider, polishEnabled: self.settings.polishWithClaude,
-                                                        status: self.currentKeySettingsLinkStatus),
-                  let provider = self.pendingKeySettingsProvider else { return }
-            self.pendingKeySettingsProvider = nil
-            self.showKeySettings(for: provider)
-        }
-    }
-
-    private static func keySettingsAction(state: State, hasPending: Bool) -> KeySettingsAction {
-        if state == .idle { return .openNow }
-        return hasPending ? .alreadyQueued : .queue
-    }
-
-    private static func linkFixActionTitle(_ fix: AILinkFix, panel: Bool = false) -> String {
-        switch fix {
-        case .login: return "AIにログイン…"
-        case .key: return panel ? "キーを設定…" : "AIのキーを設定…"
-        }
-    }
-
-    private static func pendingKeySettingsAfterLinkChange(_ provider: AIProvider?, status: AILinkStatus) -> AIProvider? {
-        guard let provider, case .down(.key(let current)) = status, current == provider else { return nil }
-        return provider
-    }
-
-    private static func shouldSchedulePendingKeySettings(state: State, provider: AIProvider?, activeProvider: AIProvider,
-                                                         polishEnabled: Bool, status: AILinkStatus) -> Bool {
-        polishEnabled && state == .idle && provider == activeProvider && pendingKeySettingsAfterLinkChange(provider, status: status) != nil
-    }
-
-    private enum KeySettingsAction: Equatable { case openNow, queue, alreadyQueued }
-
-    private var loginAction: AIStatusPanel.Action? {
-        guard let fix = linkFix else { return nil }
-        let title = Self.linkFixActionTitle(fix, panel: true)
-        return .init(title: title) { [weak self] in self?.loginToAI() }
-    }
-
-    private func linkNoticeActions() -> [AIStatusPanel.Action] {
-        var actions = [AIStatusPanel.Action(title: "閉じる") { [weak self] in self?.aiPanel.close() }]
-        if let loginAction { actions.insert(loginAction, at: 0) }
-        return actions
-    }
-
-    private func showPendingKeySettingsNotice() {
-        if let pendingKeyNoticeForCheck { pendingKeyNoticeForCheck(); return }
-        aiPanel.show(message: "AI連携が切れています。文章は保存されます。録音が終わったら開きます。",
-                     actions: linkNoticeActions(), autoCloseAfter: 6)
-    }
-
-    private func showLinkNotice() {
-        guard !linkNoticeShown else { return }
-        linkNoticeShown = true
-        let actions = linkNoticeActions()
-        loginPanelOpen = true
-        aiPanel.show(message: "AI連携が切れています。文章は保存されます。", actions: actions, autoCloseAfter: 6)
-    }
-
-    private func linkStatusChanged(from old: AILinkStatus, to new: AILinkStatus) {
-        updateStatusIcon()
-        pendingKeySettingsProvider = Self.pendingKeySettingsAfterLinkChange(pendingKeySettingsProvider, status: new)
-        if new.fix != nil {
-            Log.write("AI連携: 切れている")
-            if state == .recording { showLinkNotice() }
+    private func showAIKeySettings(for provider: AIProvider) {
+        if provider == .claude {
+            showAPIKeySettings()
         } else {
-            if old.fix != nil { Log.write("AI連携: 戻った") }
-            if old.fix != nil, new == .connected {
-                polishStatus = Self.readyStatus(for: settings.aiProvider)
-                offerPendingAfterLogin()
-            }
+            showOpenAIKeySettings()
         }
     }
 
-    private var pendingOfferActions: [AIStatusPanel.Action] {
-        guard failedPolish != nil else { return [] }
-        return [.init(title: "さきほどの文章を補正する") { [weak self] in self?.redoPolish() },
-                .init(title: "未補正のまま貼り付け") { [weak self] in self?.pasteUnpolished() }]
-    }
-
-    /// ログインが済んだら、未解決の文章をすぐ扱えるようにする。
-    private func offerPendingAfterLogin() {
-        offerPendingWhenIdle = false
-        guard failedPolish != nil else {
-            if loginPanelOpen { aiPanel.close(); loginPanelOpen = false }
-            return
-        }
-        guard state == .idle else { offerPendingWhenIdle = true; return }
-        loginPanelOpen = false
-        aiPanel.show(message: "AIに接続できました。保存していた文章を補正できます。",
-                     actions: pendingOfferActions + [.init(title: "閉じる") { [weak self] in self?.aiPanel.close() }])
-    }
-
-    private func panelActions(loginFirst: Bool = false) -> [AIStatusPanel.Action] {
-        var actions: [AIStatusPanel.Action] = []
-        let reconnect = AIStatusPanel.Action(title: "AIに再接続") { [weak self] in self?.reconnectAI() }
-        if let loginAction { actions.append(loginAction) } else if loginFirst { actions.append(reconnect) }
-        if failedPolish != nil {
-            actions.append(.init(title: "AI補正をやり直す") { [weak self] in self?.redoPolish() })
-            actions.append(.init(title: "未補正のまま貼り付け") { [weak self] in self?.pasteUnpolished() })
-        }
-        if !loginFirst && linkFix == nil { actions.append(reconnect) }
-        if let recovery = latestRecovery {
-            actions.append(.init(title: recoveryTitle(recovery)) { [weak self] in self?.redoLatestRecording() })
-        }
-        actions.append(.init(title: "閉じる") { [weak self] in self?.aiPanel.close() })
-        return actions
-    }
-
-    /// 作業キューから呼ぶ。未補正文をクリップボードに残し、自動では貼り付けない。
-    private func reportPolishFailure(_ error: Error, failed: FailedPolish, job: Int) {
-        // 何より先にディスクへ残す。話した内容はログに書かない。
-        do { try pendingStore.save(failed.pending) }
-        catch { Log.write("未解決の文章を保存できない: \(error.localizedDescription)") }
-        let provider = Settings.load().aiProvider
-        let message = PolishRecovery.failureMessage(error, provider: provider)
-        Log.write("AI補正に失敗したため貼り付けを中止: \(error.localizedDescription)")
-        DispatchQueue.main.async {
-            self.polishStatus = "仕上げ: 失敗（原文をコピー済み）"
-            self.pendingDraft = failed.result.text
-            self.rememberTranscript(failed.result.text)
-            self.copyPendingDraft()
-            self.rememberFailure(failed)
-            self.linkMonitor.reportPolish(error, provider: provider)
-        }
-        finish(nil, warning: message, target: failed.target, job: job)
-        DispatchQueue.main.async {
-            self.loginPanelOpen = self.linkFix != nil
-            self.aiPanel.show(message: message, actions: self.panelActions(loginFirst: PolishRecovery.kind(of: error) == .login))
-        }
-    }
-
-    private func beginManualJob(destination: String?) -> Int {
+    private func linkStatusChanged(to status: AILinkStatus) {
+        defer { updateStatusIcon() }
+        polishStatus = nil
+        guard shouldShowAIWarnings, status == .connected, loginPanelOpen else { return }
         aiPanel.close()
+        loginPanelOpen = false
+    }
+
+    private func beginManualJob(duration: TimeInterval?, destination: String?) -> Int {
+        recoveryNoticePanel.close()
         dictationQueue.beginRecording()
-        let job = dictationQueue.enqueue()
         setLastError(nil)
-        state = .processing
-        progressPanel.begin(destination: destination ?? "入力先")
-        return job
+        return enqueueDictation(duration: duration, destination: destination)
     }
 
     private func removeRecovered(_ name: String?, keepAudio: Bool) {
@@ -1507,108 +1320,43 @@ extension AppDelegate {
         try? FileManager.default.removeItem(at: recoveryFolder.appendingPathComponent(name))
     }
 
-    private func progressCallbacks() -> (status: (String) -> Void, progress: (Int, Int) -> Void) {
-        ({ message in DispatchQueue.main.async { self.progressPanel.update(message, detail: "認証を確かめ直して、失敗した文だけ再試行しています。") } },
-         { done, total in DispatchQueue.main.async { self.progressPanel.update("AIで補正中", detail: "補正済み \(done)／\(total)文。全文の完了を待っています。") } })
-    }
-
-    @objc private func redoPolish() {
-        guard state == .idle, let failed = failedPolish else { NSSound.beep(); return }
-        let provider = Settings.load().aiProvider
-        let job = beginManualJob(destination: failed.target?.localizedName)
-        let callbacks = progressCallbacks()
-        work.async {
-            do {
-                DispatchQueue.main.async { self.progressPanel.update("AIで補正中", detail: "保持した未補正文でやり直しています。") }
-                Polisher.resetAuthentication()
-                var output = failed.result
-                output.text = try failed.resolvedJob().run(status: callbacks.status, progress: callbacks.progress)
-                DispatchQueue.main.async {
-                    self.polishStatus = "仕上げ: やり直しで補正できました"
-                    self.linkMonitor.reportPolish(nil, provider: provider)
-                }
-                if self.finish(output, warning: nil, target: failed.target, job: job, requireFrontmost: true) { self.resolvePolish(failed) }
-            } catch {
-                self.reportPolishFailure(error, failed: failed, job: job)
-            }
-        }
-    }
-
-    @objc private func pasteUnpolished() {
-        guard state == .idle, let failed = failedPolish else { NSSound.beep(); return }
-        let job = beginManualJob(destination: failed.target?.localizedName)
-        work.async {
-            if self.finish(failed.result, warning: nil, target: failed.target, job: job, requireFrontmost: true) { self.resolvePolish(failed) }
-        }
-    }
-
     @objc private func redoLatestRecording() {
         guard state == .idle, let recovery = latestRecovery else { NSSound.beep(); return }
         let target = NSWorkspace.shared.frontmostApplication
-        let job = beginManualJob(destination: target?.localizedName)
-        let settings = Settings.load()
+        let audio = try? AVAudioFile(forReading: recovery.url)
+        let duration = audio.map { Double($0.length) / $0.fileFormat.sampleRate }
+        let job = beginManualJob(duration: duration, destination: target?.localizedName)
+        let settings = settingsLoaderForCheck?() ?? Settings.load()
         self.settings = settings
         let name = recovery.url.lastPathComponent
-        let linked = failedPolishes.first { $0.recordingName == name }
-        let callbacks = progressCallbacks()
         work.async {
-            guard let whisper = settings.resolvedWhisper else {
-                self.finish(nil, warning: Transcriber.TranscribeError.whisperMissing.localizedDescription, target: target, job: job)
-                return
+            let folder = settings.selectedClientFolder
+            let client = folder.isEmpty ? nil : ClientDictionary.cached(folder: folder)
+            if !folder.isEmpty {
+                DispatchQueue.global(qos: .utility).async {
+                    _ = ClientDictionary.prepare(folder: folder)
+                }
             }
-            let client = settings.selectedClientFolder.isEmpty ? nil : ReferencePreparation(folder: settings.selectedClientFolder).wait()
-            if settings.polishWithClaude && !settings.selectedClientFolder.isEmpty && (client == nil || client!.unavailable || client!.referenceText.isEmpty) {
-                self.finish(nil, warning: "顧客辞書を準備できませんでした。資料を確認してください。未補正文は貼り付けません。", target: target, job: job)
-                return
+            let pipeline = DictationPipeline.production(settings: settings, client: client)
+            switch pipeline.run(
+                audio: recovery.url,
+                recognize: self.recognitionForCheck ?? pipeline.recognize
+            ) {
+            case .noPaste(let reason, let noRetry, _, _):
+                if noRetry { self.markRecordingHandled(name) }
+                self.finish(nil, warning: reason, target: target, job: job)
+            case .paste(let paste):
+                guard self.finish(paste.formatted, warning: nil, target: target, job: job, requireFrontmost: true) else { return }
+                self.removeRecovered(name, keepAudio: settings.keepAudioForDebug)
             }
-            let dictionary = TermDictionary.loadForDictation()
-            let terms = dictionary.merged
-            let aliases = settings.clientNameAliases[settings.selectedClientFolder] ?? [:]
-            let transcriber = Transcriber(whisperPath: whisper, modelPath: settings.resolvedModel, language: settings.language,
-                                          initialPrompt: HintPrompt.make(terms: dictionary.manual, learned: dictionary.learned,
-                                                                         screen: nil, client: client, aliases: aliases),
-                                          fastMode: !settings.polishWithClaude, useMLX: settings.mlxForDictation)
-            let raw: String
-            do { raw = Hallucination.clean(try transcriber.transcribe(recovery.url)) }
-            catch {
-                self.finish(nil, warning: error.localizedDescription, target: target, job: job)
-                return
-            }
-            guard !raw.isEmpty, !Hallucination.isOnly(raw) else {
-                self.markRecordingHandled(name)
-                self.finish(nil, warning: "この録音からは文字を取れませんでした。", target: target, job: job)
-                return
-            }
-            let formatter = Formatter(terms: terms, forbiddenWords: StyleWords.load(from: settings.styleWordsPath),
-                                      dropSelfCorrections: settings.dropSelfCorrections, spaceAroundLatin: settings.spaceAroundLatin,
-                                      trimTrailingPeriod: settings.trimTrailingPeriod)
-            var result = formatter.format(raw)
-            let polishJob = PolishJob(text: result.text, model: settings.polishModel, effort: settings.polishEffort, context: nil, client: client,
-                                      aliases: aliases, instructions: settings.customPolishInstructions, jevSettings: settings.jev)
-            // 同じ録音の文章がすでに未解決なら、増やさず置き換える。
-            let failed = FailedPolish(id: linked?.id ?? UUID().uuidString, createdAt: linked?.createdAt ?? Date(), result: result, job: polishJob, target: target,
-                                      recordingName: name, keepAudio: settings.keepAudioForDebug, clientFolder: settings.selectedClientFolder)
-            if settings.polishWithClaude {
-                do { result.text = try polishJob.run(status: callbacks.status, progress: callbacks.progress) }
-                catch { self.reportPolishFailure(error, failed: failed, job: job); return }
-            }
-            guard !Transcriber.hasRunawayRepetition(result.text) else {
-                self.markRecordingHandled(name)
-                self.finish(nil, warning: "異常な反復を検出したため貼り付けを止めました。録音はMacの復旧用フォルダに保持します。", target: target, job: job)
-                return
-            }
-            self.noteDictationSucceeded(usedAI: settings.polishWithClaude, provider: settings.aiProvider)
-            guard self.finish(result, warning: nil, target: target, job: job, requireFrontmost: true) else { return }
-            self.removeRecovered(name, keepAudio: settings.keepAudioForDebug)
-            if let linked { self.pendingStore.remove(id: linked.id); DispatchQueue.main.async { self.failedPolishes.removeAll { $0.id == linked.id } } }
         }
     }
 
     @objc private func reconnectAI() {
-        guard state == .idle else { NSSound.beep(); return }
-        let provider = Settings.load().aiProvider
-        polishStatus = "仕上げ: \(provider.shortName) への接続を確認中"
-        aiPanel.show(message: "\(provider.shortName) への接続を確かめています。", actions: [])
+        guard shouldShowAIWarnings, state == .idle else { return }
+        let provider = settings.aiProvider
+        polishStatus = "会議用AIの接続を確認中（\(provider.shortName)）"
+        aiPanel.show(message: "会議用AI（\(provider.shortName)）への接続を確認しています。", actions: [])
         DispatchQueue.global(qos: .userInitiated).async {
             let outcome = AIConnection.reconnect(provider: provider)
             DispatchQueue.main.async { self.present(outcome, provider: provider) }
@@ -1616,40 +1364,41 @@ extension AppDelegate {
     }
 
     private func present(_ outcome: AIConnection.Outcome, provider: AIProvider) {
+        guard shouldShowAIWarnings, provider == settings.aiProvider else { return }
         linkMonitor.reportReconnect(outcome, provider: provider)
         loginPanelOpen = false
         let close = AIStatusPanel.Action(title: "閉じる") { [weak self] in self?.aiPanel.close() }
-        let again = AIStatusPanel.Action(title: "AIに再接続") { [weak self] in self?.reconnectAI() }
+        let again = AIStatusPanel.Action(title: SettingsWindowController.reconnectTitle) { [weak self] in self?.reconnectAI() }
         switch outcome {
         case .connected(let name):
-            polishStatus = "仕上げ: \(name) に接続できました"
-            setLastError(nil)
+            polishStatus = "会議用AIに接続済み（\(name)）"
             updateStatusIcon()
-            aiPanel.show(message: "\(name) に接続できました。", actions: pendingOfferActions + [close])
+            aiPanel.show(message: "会議用AI（\(name)）に接続できました。", actions: [close])
         case .needsLogin(let tool, let executable, let arguments):
-            polishStatus = "仕上げ: ⚠️ \(tool) のログインが必要"
+            polishStatus = "会議用AIには \(tool) のログインが必要です。"
             let login = AIStatusPanel.Action(title: "ターミナルで \(tool) にログイン") { [weak self] in
-                self?.linkMonitor.noteLoginOpened()
                 self?.openLogin(tool: tool, executable: executable, arguments: arguments)
             }
             loginPanelOpen = true
-            aiPanel.show(message: "\(tool) のログインが切れています。ターミナルでログインすると自動で確かめます。", actions: [login, again, close])
+            aiPanel.show(message: "会議用AIに接続するには、\(tool) にログインしてください。ターミナルでログインすると自動で接続を確認します。", actions: [login, again, close])
         case .needsKey(let keyProvider):
-            polishStatus = "仕上げ: ⚠️ APIキーを確認してください"
+            polishStatus = "会議用AIのAPIキーを確認してください。"
             let setKey = AIStatusPanel.Action(title: "APIキーを設定…") { [weak self] in
                 self?.aiPanel.close()
-                if keyProvider == .claude { self?.showAPIKeySettings() } else { self?.showOpenAIKeySettings() }
+                self?.showAIKeySettings(for: keyProvider)
             }
-            aiPanel.show(message: "APIキーが無いか、無効です。キーを入れたあと、「AIに再接続」を押してください。", actions: [setKey, again, close])
+            aiPanel.show(message: "会議用AIのAPIキーが未設定か無効です。キーを設定し、「\(SettingsWindowController.reconnectTitle)」を押してください。", actions: [setKey, again, close])
         case .failed(let reason):
-            polishStatus = "仕上げ: ⚠️ \(provider.shortName) に接続できません"
-            aiPanel.show(message: "\(provider.shortName) に接続できませんでした。\(reason)", actions: [again, close])
+            polishStatus = "会議用AIに接続できません（\(provider.shortName)）"
+            aiPanel.show(message: "会議用AI（\(provider.shortName)）に接続できませんでした。\(reason)", actions: [again, close])
         }
     }
 
     private func openLogin(tool: String, executable: String, arguments: [String]) {
+        guard shouldShowAIWarnings else { return }
         do {
             NSWorkspace.shared.open(try AIConnection.writeLoginScript(tool: tool, executable: executable, arguments: arguments))
+            linkMonitor.noteLoginOpened()
             Log.write("\(tool) のログインをターミナルで開いた")
         } catch {
             aiPanel.show(message: "ターミナルを開けませんでした。\(error.localizedDescription)", actions: [])
@@ -1748,7 +1497,7 @@ extension AppDelegate {
         meetingContinuity.reset()
         setLastError(nil)
         Log.write("Meet参加検知: 会議録音開始")
-        progressPanel.reset()
+        menuProgress.reset()
         meeting.begin(title: signal?.title ?? "", meetingCode: code, browserPID: chrome.processIdentifier, settings: Settings.load())
     }
 
@@ -1763,79 +1512,23 @@ extension AppDelegate {
 // MARK: - メニューの確認
 extension AppDelegate {
     /// メニューと設定を実物で見るための起動。録音も通信もせず、3分で終わる。
-    /// --menu-preview-normal / --menu-preview-failed はメニューを開き、--menu-preview-settings は設定を開く。
+    /// --menu-preview-normal はメニューを開き、--menu-preview-settings は設定を開く。
     private func startMenuPreview(_ kind: String) {
         meetWatchTimer?.invalidate()
         meeting.suspendBackgroundRetry()
         hotKeyRegistered = true
-        if kind == "--menu-preview-failed" {
-            fillFailedStateForCheck()
-            ignoreRecoveryResolution = true
-        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             if kind == "--menu-preview-settings" { self.showPreferences() } else { self.statusItem.button?.performClick(nil) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 180) { exit(0) }
     }
 
-    private func fillFailedStateForCheck() {
-        let result = FormatResult(text: "確認用の文章です")
-        let job = PolishJob(text: result.text, model: "", effort: "", context: nil, client: nil, aliases: [:], instructions: "", jevSettings: settings.jev)
-        failedPolishes = [FailedPolish(result: result, job: job, target: nil, recordingName: nil, keepAudio: true, clientFolder: "")]
-        polishStatus = "仕上げ: 失敗（原文をコピー済み）"
-        setLastError(PolishRecovery.failureMessage(Polisher.PolishError.maxLoginRequired, provider: .claude))
-        history = [result.text]
-        pendingDraft = result.text
-        updateStatusIcon()
-    }
-
     static func runMenuLayoutTests() -> Bool {
+        let previousSettingsReadOnly = Self.settingsReadOnlyForChecks
+        Self.settingsReadOnlyForChecks = true
+        defer { Self.settingsReadOnlyForChecks = previousSettingsReadOnly }
         var passed = true
         func check(_ name: String, _ good: Bool) { print((good ? "PASS: " : "FAIL: ") + name); passed = passed && good }
-        let keyFix = AILinkFix.key(.claude)
-        let keyRow = Self.linkFixPresentation(keyFix, pendingKeySettings: false)
-        check("小窓のキー切れ行はキー設定へ案内", Self.linkFixActionTitle(keyFix, panel: true) == "キーを設定…")
-        check("メニュー先頭のキー切れ行はキー設定へ案内", keyRow.title == "AIのキーを設定…" && keyRow.action == #selector(loginToAI))
-        check("予約中はメニューのツールチップに録音後の案内", Self.linkFixPresentation(keyFix, pendingKeySettings: true).tooltip.contains("録音が終わったら開きます"))
-        check("ログイン切れの小窓とメニュー名は維持", Self.linkFixActionTitle(.login(tool: "Codex", executable: "codex", arguments: []), panel: true) == "AIにログイン…" && Self.linkFixPresentation(.login(tool: "Codex", executable: "codex", arguments: []), pendingKeySettings: false).title == "AIにログイン…")
-        check("録音中のキー設定操作は予約し、再押下も案内する", Self.keySettingsAction(state: .recording, hasPending: false) == .queue && Self.keySettingsAction(state: .recording, hasPending: true) == .alreadyQueued)
-        check("待機中は古い予約があってもクリックで今すぐ開く", Self.keySettingsAction(state: .idle, hasPending: true) == .openNow)
-        let keyFlow = AppDelegate()
-        keyFlow.meeting.suspendBackgroundRetry()
-        keyFlow.avoidKeychainForCheck = true
-        keyFlow.settings.polishWithClaude = true
-        keyFlow.settings.aiProvider = .claude
-        keyFlow.keySettingsStatusOverride = .down(.key(.claude))
-        keyFlow.linkNoticeShown = true  // 状態変更から通知窓を出さない
-        var openedProvider: AIProvider?
-        var keySettingsOpenCount = 0
-        var pendingNoticeCount = 0
-        keyFlow.keySettingsOpenerForCheck = { openedProvider = $0; keySettingsOpenCount += 1 }
-        keyFlow.pendingKeyNoticeForCheck = { pendingNoticeCount += 1 }
-        keyFlow.enqueueKeySettingsOpen = { $0() }
-        check("小窓のキー設定アクションが表示される", keyFlow.loginAction?.title == "キーを設定…" && keyFlow.linkNoticeActions().first?.title == "キーを設定…")
-        let keyMenu = NSMenu()
-        keyFlow.menuNeedsUpdate(keyMenu)
-        check("実際のメニュー先頭がキー設定行", keyMenu.items.first?.title == "AIのキーを設定…" && keyMenu.items.first?.action == #selector(loginToAI))
-        keyFlow.state = .recording
-        keyFlow.loginToAI()
-        keyFlow.loginToAI()
-        check("録音中に本番アクションを押すと予約し、再押下も案内する", keyFlow.pendingKeySettingsProvider == .claude && pendingNoticeCount == 2 && openedProvider == nil)
-        keyFlow.state = .idle
-        check("待機への実遷移で予約が消費され設定画面を1回開く", keyFlow.pendingKeySettingsProvider == nil && openedProvider == .claude && keySettingsOpenCount == 1)
-
-        keyFlow.state = .recording
-        keyFlow.pendingKeySettingsProvider = .claude
-        keyFlow.linkStatusChanged(from: .down(.key(.claude)), to: .down(.login(tool: "Codex", executable: "codex", arguments: [])))
-        check("別の修復状態に変わると実処理で古い予約を取り消す", keyFlow.pendingKeySettingsProvider == nil)
-        keyFlow.pendingKeySettingsProvider = .claude
-        keyFlow.linkStatusChanged(from: .down(.key(.claude)), to: .connected)
-        check("連携回復時に実処理で予約を取り消す", keyFlow.pendingKeySettingsProvider == nil)
-
-        keyFlow.settings.polishWithClaude = false
-        keyFlow.pendingKeySettingsProvider = .claude
-        keyFlow.state = .idle
-        check("AI補正をオフにしたら予約を破棄し自動で開かない", keyFlow.pendingKeySettingsProvider == nil && keySettingsOpenCount == 1)
         let googleAuthFailure = "Googleの認証更新に失敗しました。VoiceInputのメニューからGoogleドライブへ再接続してください。"
         let refreshFailure = MeetingGoogleDrive.Failure(message: googleAuthFailure, kind: .needsReconnect)
         check("Google認証更新の Failure はGoogle連携へ進む", Self.reconnectAction(for: refreshFailure.kind) == #selector(connectMeetingGoogle))
@@ -1857,19 +1550,10 @@ extension AppDelegate {
         check("再接続が必要な各 Google Failure は型で連携へ進む", reconnectFailures.allSatisfy { Self.reconnectAction(for: $0.kind) == #selector(connectMeetingGoogle) })
         let busyStatus = Self.meetingStatusHeadline("要確認: Googleの認証更新に失敗しました", failureKind: .needsReconnect, busyReason: "会議データの処理中は再連携できません")
         check("会議処理中のGoogle status行は無効で理由を表示", busyStatus.action == nil && !busyStatus.enabled && busyStatus.detail == "会議データの処理中は再連携できません")
-        check("blocked内にログイン語があっても設定へ案内", Self.aiReconnectAction(for: .blocked("認証を確認してください", fromPolish: false)) == #selector(showPreferences))
-        check("downのログイン状態はログイン画面へ案内", Self.aiReconnectAction(for: .down(.login(tool: "Codex", executable: "codex", arguments: []))) == #selector(loginToAI))
-        check("downのOpenAIキー状態はOpenAIキー設定へ案内", Self.aiReconnectAction(for: .down(.key(.openAIAPI))) == #selector(showOpenAIKeySettings))
-        check("downのClaudeキー状態はClaudeキー設定へ案内", Self.aiReconnectAction(for: .down(.key(.claude))) == #selector(showAPIKeySettings))
-        check("OpenAIキー不足はOpenAIキー設定へ案内", Self.missingRequirementAction(.openAIKeyMissing) == #selector(showOpenAIKeySettings))
-        check("Claude CLI不足はAI設定へ案内", Self.missingRequirementAction(.cliMissing) == #selector(showPreferences))
-        check("Codex CLI不足はAI設定へ案内", Self.missingRequirementAction(.codexMissing) == #selector(showPreferences))
         let app = AppDelegate()
         app.meeting.suspendBackgroundRetry()
         app.avoidKeychainForCheck = true
-        app.settings.polishWithClaude = false   // 接続先の確認でキーチェーンを読まない
         app.hotKeyRegistered = true
-        app.polishStatus = "仕上げ: 確認"
         app.setLastError(googleAuthFailure, googleFailureKind: .needsReconnect)
         check("Google認証失敗の行は再連携ツールチップ", app.headline?.action == #selector(connectMeetingGoogle) && app.headline?.detail == "クリックで再連携の画面を開きます")
         app.state = .recording
@@ -1888,114 +1572,118 @@ extension AppDelegate {
             let inner = menu.items.compactMap(\.submenu).flatMap(\.items).filter { !$0.isSeparatorItem }.map(\.title)
             return (top, top + inner)
         }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("voice-input-recovery-menu-\(UUID().uuidString)")
+        app.recoveryFolder = folder
+        app.ignoreRecoveryResolution = true
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let legacy = folder.appendingPathComponent("unpolished-legacy.json")
+        let contents = Data(#"{"text":"旧版で保存した補正前の文章です。"}"#.utf8)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try contents.write(to: legacy)
+        } catch {
+            check("復旧メニューのテスト用ファイルを作成", false)
+            return false
+        }
         let normal = titles()
         check("普段のメニューは10項目以内", normal.top.count <= 10)
-        check("普段のメニューに主要な操作がある", ["録音を始める", "履歴", "通常モード", "高速入力モード", "会議", "設定…", "音声入力を終了"].allSatisfy(normal.top.contains))
-        check("普段のメニューに失敗の操作を出さない", !normal.all.contains { $0 == "AIに再接続" || $0 == "AI補正をやり直す" || $0 == "未補正のまま貼り付け" })
+        check("普段のメニューに主要な操作がある", ["録音を始める", "履歴", "会議", "設定…", "音声入力を終了"].allSatisfy(normal.top.contains))
+        check("旧入力モードと補正の復旧操作を出さない",
+              ["通常モード", "高速入力モード", SettingsWindowController.reconnectTitle, "AI補正をやり直す", "未補正のまま貼り付け"].allSatisfy { !normal.all.contains($0) })
         check("普段のメニューに内部の情報を出さない", !normal.all.contains { $0.hasPrefix("画面参照") || $0.hasPrefix("顧客") || $0.hasPrefix("仕上げ:") || $0.contains("⌥Space") })
         let menu = NSMenu()
         app.menuNeedsUpdate(menu)
         check("録音の項目に ⌥Space を出す", menu.items.first { $0.title == "録音を始める" }?.keyEquivalent == " ")
-        app.fillFailedStateForCheck()
-        let failed = titles()
-        check("失敗中のメニューも12項目以内", failed.top.count <= 12)
-        check("失敗中は復旧の操作を上に出す", ["AI補正をやり直す", "未補正のまま貼り付け", "AIに再接続"].allSatisfy(failed.top.contains))
-        check("失敗中は先頭に1行だけ知らせる", failed.top.first?.hasPrefix("⚠️") == true && failed.top.filter { $0.hasPrefix("⚠️") }.count == 1)
-        check("失敗の1行は短い", (failed.top.first?.count ?? 99) <= 40)
+
+        app.settings.aiProvider = .claude
+        let login = AIConnection.Outcome.needsLogin(tool: "Claude Code", executable: "/bin/false", arguments: ["auth", "login"])
+        var linkError: Error? = Polisher.PolishError.maxLoginRequired
+        var lightChecks = 0
+        let monitor = AILinkMonitor(activeProvider: { [weak app] in app?.activeMeetingAIProvider }, light: { _ in
+            lightChecks += 1
+            if let linkError { throw linkError }
+        }, probe: { _ in }, inline: true)
+        app.linkMonitor = monitor
+        app.refreshMeetingAILink()
+        check("会議の待機中はAIを監視しない", app.activeMeetingAIProvider == nil && lightChecks == 0)
+
+        app.meetingActivityForCheck = (.recording, true, "会議を録音中")
+        app.refreshMeetingAILink()
+        app.menuNeedsUpdate(menu)
+        check("会議録音中のAI切断をメニューとアイコン用の案内に表示",
+              menu.items.first?.title == "AIにログイン…"
+                  && menu.items.first?.action == #selector(repairMeetingAILink)
+                  && app.meetingAIStatus?.contains("会議の議事録") == true)
+        app.refreshMeetingAILink()
+        app.refreshMeetingAILink()
+        check("会議の経過通知でAI認証確認を繰り返さない", lightChecks == 1)
+
+        app.meetingActivityForCheck = (.finishing, true, "議事録を処理中")
+        app.refreshMeetingAILink()
+        check("会議処理中も警告を表示し、状態が変わった時にAIを確認",
+              titles().top.contains("AIにログイン…") && lightChecks == 2)
+        app.meetingActivityForCheck = (.idle, false, "要確認: 議事録を作成できませんでした")
+        app.refreshMeetingAILink()
+        check("会議の要確認ではAI切断の警告と再接続を表示",
+              titles().top.contains("AIにログイン…") && app.meetingAIStatus != nil
+                  && app.activeMeetingAIProvider == .claude)
+
+        app.meetingActivityForCheck = nil
+        // 切断が監視側に残っている瞬間にも、待機中の表示を抑える。
+        check("会議の待機中はAI未接続でもメニューと設定に警告を出さない",
+              monitor.status.fix != nil && !titles().top.contains("AIにログイン…")
+                  && app.meetingAIConnectionNotice == nil && app.meetingAIStatus == nil)
+        let windowsBefore = NSApplication.shared.windows.count
+        app.present(login, provider: .claude)
+        check("待機中にAI認証結果が届いても小窓を出さない",
+              NSApplication.shared.windows.count == windowsBefore && !app.loginPanelOpen)
+        app.state = .recording
+        check("通常の録音中は会議用AIの警告を出さない", !titles().top.contains("AIにログイン…"))
+        app.state = .idle
+        app.refreshMeetingAILink()
+        check("会議が待機中に戻るとAI監視の状態を解除", monitor.tracker.provider == nil && monitor.status == .unknown)
+
+        app.meetingActivityForCheck = (.idle, false, "要確認: 議事録を作成できませんでした")
+        app.refreshMeetingAILink()
+        monitor.reportReconnect(.connected("Claude"), provider: .claude)
+        check("会議用AIへの接続が戻るとログイン案内を消す",
+              !titles().top.contains("AIにログイン…") && app.meetingAIConnectionNotice == nil)
+
+        monitor.reportReconnect(.needsKey(.claude), provider: .claude)
+        app.menuNeedsUpdate(menu)
+        check("会議用AIのキー設定を案内する",
+              menu.items.first?.title == "会議用AIのAPIキーを設定…"
+                  && menu.items.first?.action == #selector(repairMeetingAILink))
+
+        linkError = Polisher.PolishError.codexMissing
+        monitor.checkNow()
+        app.menuNeedsUpdate(menu)
+        check("会議用AIの準備不足は理由と設定を案内する",
+              menu.items.first?.toolTip?.contains("Codex CLI") == true
+                  && menu.items.first?.action == #selector(showPreferences)
+                  && !titles().top.contains("AIにログイン…"))
+        monitor.reportPolish(Polisher.PolishError.usageLimit, provider: .claude)
+        check("会議の要確認ではAIの利用上限を表示", titles().top.first?.hasPrefix("⚠️ 会議用AI: ") == true
+              && app.meetingAIConnectionNotice?.detail == monitor.status.blockedMessage
+              && monitor.status.blockedMessage != nil)
+        app.meetingActivityForCheck = nil
+        check("会議の待機中はAIの利用上限や準備不足を表示しない",
+              app.meetingAIConnectionNotice == nil && app.meetingAIStatus == nil)
+        check("旧補正ファイルだけでは復旧の項目を出さない", !normal.top.contains { $0.hasPrefix("前回の録音からやり直す") })
+        let wav = folder.appendingPathComponent("rec-recovery.wav")
+        do {
+            try SpeechSegments.wav(Array(repeating: 0.1, count: 16_000)).write(to: wav)
+        } catch {
+            check("復旧メニューのテスト用録音を作成", false)
+            return false
+        }
+        check("前回の録音からやり直す項目を出す", titles().top.contains { $0.hasPrefix("前回の録音からやり直す") })
+        check("復旧メニューで旧補正ファイルの中身が保持される", (try? Data(contentsOf: legacy)) == contents)
         app.pendingDraft = "変換の途中の文"
         check("履歴の先頭に無い文字起こしは履歴から取れる", titles().all.contains("直前の文字起こし結果をコピー"))
-        app.pendingDraft = app.history.first
+        app.rememberTranscript("変換の途中の文")
         check("履歴と同じなら直前のコピーを重ねない", !titles().all.contains("直前の文字起こし結果をコピー"))
         return passed
     }
 
-    /// 連携切れのメニューと、再起動をまたいだ未解決の文章を確かめる。呼び出し側がキーを隠し、偽の CLI を用意する。
-    static func runLinkMenuTests(folder: URL, cliPath: String) -> Bool {
-        var passed = true
-        func check(_ name: String, _ good: Bool) { print((good ? "PASS: " : "FAIL: ") + name); passed = passed && good }
-        func makeApp() -> AppDelegate {
-            let app = AppDelegate()
-            app.meeting.suspendBackgroundRetry()
-            app.avoidKeychainForCheck = true
-            app.hotKeyRegistered = true
-            app.polishStatus = "仕上げ: 確認"
-            app.settings.polishWithClaude = true
-            app.settings.aiProvider = .claude
-            app.settings.selectedClientFolder = ""
-            app.recoveryFolder = folder
-            app.pendingStore = PendingPolishStore(folder: folder)
-            return app
-        }
-        func titles(_ app: AppDelegate) -> [String] {
-            let menu = NSMenu()
-            app.menuNeedsUpdate(menu)
-            return menu.items.filter { !$0.isSeparatorItem }.map(\.title)
-        }
-        let everyday = ["録音を始める", "履歴", "通常モード", "高速入力モード", "会議", "設定…", "音声入力を終了"]
-        var loggedIn = true
-        let app = makeApp()
-        let monitor = AILinkMonitor(activeProvider: { [unowned app] in app.settings.polishWithClaude ? app.settings.aiProvider : nil },
-                                    light: { _ in if !loggedIn { throw Polisher.PolishError.maxLoginRequired } }, probe: { _ in }, inline: true)
-        app.linkMonitor = monitor
-        monitor.onChange = { [unowned app] old, new in app.linkStatusChanged(from: old, to: new) }
-        monitor.checkNow()
-        check("つながっていれば AIにログイン を出さない", !titles(app).contains("AIにログイン…"))
-        check("つながっていれば普段の7項目のまま", titles(app).filter { !$0.hasPrefix("⚠️") } == everyday)   // 試験の実行ファイルには権限の知らせが出る
-        loggedIn = false
-        monitor.checkNow()
-        let down = titles(app)
-        check("切れたらメニューの先頭が AIにログイン", down.first == "AIにログイン…")
-        check("切れていても録音など普段の項目はそのまま", everyday.allSatisfy(down.contains))
-        check("切れているときは AIに再接続 を重ねない", !down.contains("AIに再接続"))
-        let downMenu = NSMenu()
-        app.menuNeedsUpdate(downMenu)
-        check("録音の項目は押せる", downMenu.items.first { $0.title == "録音を始める" }?.isEnabled == true)
-        check("AIにログイン は押せる", downMenu.items.first?.isEnabled == true && downMenu.items.first?.target === app && downMenu.items.first?.action == #selector(loginToAI))
-        app.settings.polishWithClaude = false
-        check("高速入力モードでは AIにログイン を出さない", !titles(app).contains("AIにログイン…"))
-        app.settings.polishWithClaude = true
-        monitor.checkNow()
-        loggedIn = true
-        monitor.checkNow()
-        check("ログインが済むと AIにログイン が消える", !titles(app).contains("AIにログイン…"))
-        monitor.reportPolish(Polisher.PolishError.usageLimit, provider: .claude)
-        let limited = titles(app)
-        check("利用上限ではログインを促さない", !limited.contains("AIにログイン…"))
-        check("利用上限は先頭に説明を出す", limited.first?.hasPrefix("⚠️") == true && limited.first?.contains("利用上限") == true)
-
-        // 再起動相当: 別の AppDelegate が同じフォルダから読み戻す
-        let store = PendingPolishStore(folder: folder)
-        let item = PendingPolish(id: UUID().uuidString, createdAt: Date(), text: "試験の長い文章です。", styleWarnings: [], targetBundleID: nil,
-                                 recordingName: "rec-pending.wav", keepAudio: false, clientFolder: "")
-        check("未解決の文章を保存できる", (try? store.save(item)) != nil)
-        let restarted = makeApp()
-        restarted.restorePendingPolishes()
-        let restored = titles(restarted)
-        check("再起動しても AI補正をやり直す が使える", restored.contains("AI補正をやり直す"))
-        check("再起動しても 未補正のまま貼り付け が使える", restored.contains("未補正のまま貼り付け"))
-        check("再起動しても本文が残る", restarted.failedPolish?.result.text == item.text)
-        if let failed = restarted.failedPolish {
-            check("再起動後のやり直しで補正できる", (try? failed.resolvedJob().run()) == "整形後の文。")
-        } else { check("再起動後のやり直しで補正できる", false) }
-
-        // 後の録音の成功では消さない
-        let wav = folder.appendingPathComponent("rec-pending.wav")
-        FileManager.default.createFile(atPath: wav.path, contents: Data(count: 40_000))
-        restarted.noteDictationSucceeded(usedAI: true, provider: .claude)
-        check("後の録音が成功しても文章は未解決のまま", restarted.failedPolish?.id == item.id && store.loadAll().count == 1)
-        check("後の録音が成功しても録音ファイルは未解決のまま", restarted.latestRecovery?.url.lastPathComponent == "rec-pending.wav")
-        restarted.linkMonitor = AILinkMonitor(activeProvider: { .claude }, light: { _ in }, probe: { _ in }, inline: true)
-        restarted.linkMonitor.checkNow()
-        check("つながっていれば未解決の文章があっても AIに再接続 を出さない", !titles(restarted).contains("AIに再接続"))
-
-        // 新しいものから扱い、解決したら外す
-        if let failed = restarted.failedPolish {
-            restarted.pendingStore.remove(id: failed.id)
-            restarted.removeRecovered(failed.recordingName, keepAudio: failed.keepAudio)
-            restarted.failedPolishes.removeAll { $0.id == failed.id }
-        }
-        check("解決した文章はメニューから消える", !titles(restarted).contains("AI補正をやり直す") && store.loadAll().isEmpty)
-        check("解決した録音は消える", !FileManager.default.fileExists(atPath: wav.path))
-        return passed
-    }
 }

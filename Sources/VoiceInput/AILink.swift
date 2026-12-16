@@ -8,7 +8,7 @@ enum AILinkFix: Equatable {
 
 enum AILinkStatus: Equatable {
     case unknown, connected
-    /// ログインかキーの設定で直る。メニューバーに「!」を出す。
+    /// ログインかキーの設定で直る。
     case down(AILinkFix)
     /// ログインでは直らない（利用上限・CLI が無いなど）。説明だけ出す。
     case blocked(String, fromPolish: Bool)
@@ -84,13 +84,14 @@ struct AILinkTracker {
         }
     }
 
-    /// 利用上限などの知らせは次の録音で確かめ直す。
-    mutating func clearPolishBlock() {
-        if case .blocked(_, fromPolish: true) = status { status = .unknown }
-    }
-
     /// キーを入れ直したら、前の 401 を引きずらない。
     mutating func keyChanged() { awaitingRealResponse = false }
+
+    /// 再接続でログイン切れを検出したら、その案内を保持して応答まで確かめる。
+    mutating func requireLogin(tool: String, executable: String, arguments: [String]) {
+        status = .down(.login(tool: tool, executable: executable, arguments: arguments))
+        awaitingRealResponse = true
+    }
 
     /// ログインで直る形で、軽い確認では解消が分からないときだけ true。
     var needsRealResponseCheck: Bool {
@@ -160,12 +161,6 @@ final class AILinkMonitor {
 
     func tick() { if isDue { checkNow() } }
 
-    /// 録音開始のように続けて呼ばれる場所用。直前に確かめたばかりなら省く。
-    func checkIfStale(olderThan seconds: TimeInterval) {
-        if let lastCheck, clock() - lastCheck < seconds { return }
-        checkNow()
-    }
-
     func checkNow() {
         guard let provider = activeProvider() else { mutate { $0.adopt(nil) }; return }
         mutate { $0.adopt(provider) }
@@ -217,8 +212,8 @@ final class AILinkMonitor {
             tracker.adopt(provider)
             switch outcome {
             case .connected: tracker.observeProbe(nil, provider: provider)
-            case .needsLogin(let name, _, _):
-                tracker.observeProbe(name == "Codex" ? Polisher.PolishError.codexLoginRequired : Polisher.PolishError.maxLoginRequired, provider: provider)
+            case .needsLogin(let tool, let executable, let arguments):
+                tracker.requireLogin(tool: tool, executable: executable, arguments: arguments)
             case .needsKey(let keyProvider):
                 tracker.observeProbe(keyProvider == .claude ? Polisher.PolishError.cliMissing : Polisher.PolishError.openAIKeyMissing, provider: provider)
             case .failed: break
@@ -226,7 +221,6 @@ final class AILinkMonitor {
         }
     }
 
-    func clearPolishBlock() { mutate { $0.clearPolishBlock() } }
     func noteLoginOpened() { loginOpenedAt = clock() }
     func noteKeyChanged() { mutate { $0.keyChanged() }; checkNow() }
 
@@ -249,40 +243,5 @@ final class AILinkMonitor {
 
     private func foreground(_ body: @escaping () -> Void) {
         if inline { body() } else { DispatchQueue.main.async(execute: body) }
-    }
-}
-
-/// 連携切れのアイコン。色を固定して描くので、メニューバーが明るくても暗くても見える。
-enum AILinkIcon {
-    static let description = "AIとの連携が切れています"
-
-    static func image() -> NSImage? {
-        let configuration = NSImage.SymbolConfiguration(pointSize: 15, weight: .bold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [.white, .systemRed]))
-        let image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: description)?
-            .withSymbolConfiguration(configuration)
-        image?.isTemplate = false
-        return image
-    }
-
-    /// 見た目の確認用。白地と黒地に並べて PNG へ書き出す。画面は撮らない。
-    static func renderSample(to url: URL) -> Bool {
-        guard let image = image(),
-              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 240, pixelsHigh: 120, bitsPerSample: 8, samplesPerPixel: 4,
-                                            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return false }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        for (x, color) in [(CGFloat(0), NSColor.white), (120, NSColor.black)] {
-            color.setFill()
-            NSRect(x: x, y: 0, width: 120, height: 120).fill()
-            let size = image.size
-            let scale = 64 / max(size.width, size.height)
-            let box = NSSize(width: size.width * scale, height: size.height * scale)
-            image.draw(in: NSRect(x: x + (120 - box.width) / 2, y: (120 - box.height) / 2, width: box.width, height: box.height))
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        guard let data = bitmap.representation(using: .png, properties: [:]) else { return false }
-        return (try? data.write(to: url)) != nil
     }
 }

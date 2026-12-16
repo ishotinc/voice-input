@@ -23,6 +23,17 @@ final class ResidentTranscriber {
         let shared = useMLX ? mlxShared : Self.shared
         shared.queue.async { do { try shared.start(modelPath: modelPath) } catch { Log.write("whisper常駐準備失敗（次回は再試行／CLI）") } }
     }
+
+    @discardableResult
+    static func prepare(modelPath: URL, useMLX: Bool = false) throws -> TimeInterval {
+        let shared = useMLX ? mlxShared : Self.shared
+        return try shared.queue.sync {
+            let started = ProcessInfo.processInfo.systemUptime
+            try shared.start(modelPath: modelPath)
+            return ProcessInfo.processInfo.systemUptime - started
+        }
+    }
+
     static func shutdown() { shared.stop(permanent: true); mlxShared.stop(permanent: true) }
     static func transcribe(audio: URL, modelPath: URL, language: String, prompt: String, fastMode: Bool, useMLX: Bool = false) throws -> String {
         let shared = useMLX ? mlxShared : Self.shared
@@ -123,7 +134,7 @@ final class ResidentTranscriber {
             guard let helper = Bundle.main.url(forResource: "mlx-server", withExtension: "py") else { throw ResidentError.unavailable }
             owned.arguments = ["-c", guardian, "voice-input-guardian", String(ProcessInfo.processInfo.processIdentifier), executable,
                 helper.path, "--port", String(port), "--prefix", prefix,
-                "--model", NSHomeDirectory() + "/.voice-input/mlx-models/large-v3-turbo"]
+                "--model", Paths.mlxLargeV3.path]
             var environment = ProcessInfo.processInfo.environment
             environment["HF_HUB_OFFLINE"] = "1"; environment["TOKENIZERS_PARALLELISM"] = "false"
             owned.environment = environment

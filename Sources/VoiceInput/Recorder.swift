@@ -4,6 +4,10 @@ import CoreAudio
 
 /// マイクから 16kHz・モノラル・16bit PCM の .wav に落とす。whisper.cpp がこの形式を前提にする。
 final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    static let minimumRecordingDuration: TimeInterval = 0.4
+    static let silentPeakThreshold: Float = 0.02
+    static let silentRMSThreshold: Float = 0.004
+
     enum RecorderError: LocalizedError {
         case noInput
         case converterUnavailable
@@ -260,8 +264,10 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
 
         /// 声が入っていないと判断できるか。
         /// ピークだけで見ると、物音ひとつで「入っている」ことになってしまう。
-        var looksSilent: Bool { peak < 0.02 || rms < 0.004 }
-        var tooShort: Bool { duration < 0.4 }
+        var looksSilent: Bool {
+            peak < Recorder.silentPeakThreshold || rms < Recorder.silentRMSThreshold
+        }
+        var tooShort: Bool { duration < Recorder.minimumRecordingDuration }
     }
 
     @discardableResult

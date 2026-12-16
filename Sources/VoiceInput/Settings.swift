@@ -1,8 +1,35 @@
 import Foundation
 
+enum DictationModelState {
+    case largeV3, turbo, custom, mlx, missing
+
+    static let helpURL = URL(string: "https://i-shot.jp/apps/voice-input/help/#model")!
+
+    static func resolve(largeV3Exists: Bool, turboExists: Bool, modelPath: String, useMLX: Bool) -> Self {
+        if useMLX { return .mlx }
+        if !modelPath.isEmpty { return .custom }
+        if largeV3Exists { return .largeV3 }
+        return turboExists ? .turbo : .missing
+    }
+
+    var title: String {
+        switch self {
+        case .largeV3: return "large-v3（正確さ優先）"
+        case .turbo: return "turbo（速さ優先）"
+        case .custom: return "指定したモデル"
+        case .mlx: return "large-v3（MLX）"
+        case .missing: return "未導入"
+        }
+    }
+
+    func shouldShowGuide(dismissed: Bool) -> Bool {
+        self == .turbo && !dismissed
+    }
+}
+
 /// メニューバーから変えられる設定。~/.voice-input/settings.json に置く。
 struct Settings: Codable {
-    /// Claude Code Max で仕上げるか。ユーザー指定により既定オン。
+    /// 旧版に戻したときのために保持する設定。
     var polishWithClaude: Bool = true
     var jev = JevSettings()
     /// 文字起こしの言語。
@@ -12,7 +39,11 @@ struct Settings: Codable {
     /// モデルの場所。空なら ~/.voice-input/models/ の既定モデル。
     var modelPath: String = ""
     var useMLXForDictation: Bool = false
-    var mlxForDictation: Bool { useMLXForDictation && resolvedModel.lastPathComponent == "ggml-large-v3-turbo-q5_0.bin" }
+    var modelGuideDismissed: Bool = false
+    var mlxForDictation: Bool { Self.shouldUseMLX(useMLXForDictation: useMLXForDictation, modelPath: modelPath) }
+    static func shouldUseMLX(useMLXForDictation: Bool, modelPath: String) -> Bool {
+        useMLXForDictation && (modelPath.isEmpty || URL(fileURLWithPath: modelPath).standardizedFileURL == Paths.largeV3Model.standardizedFileURL)
+    }
     /// 「〜じゃなくて、〜」の言い直しで前半を落とすか。
     var dropSelfCorrections: Bool = true
     /// 録音を始めたときに鳴らす音。空文字なら鳴らさない。
@@ -39,9 +70,9 @@ struct Settings: Codable {
 
     /// Read the target input field locally at recording start.
     var useScreenContext: Bool = true
-    /// Separate consent: send bounded context to Claude only when both toggles are on.
+    /// 旧版の画面共有設定。保存互換性のために保持する。
     var shareScreenContextWithClaude: Bool = true
-    /// User's formatting preferences, subordinate to preserving the spoken content.
+    /// 旧版の文体設定。保存互換性のために保持する。
     var customPolishInstructions: String = ""
 
     /// AI補正が直した語を数えて、用語辞書に自動で足すか。保存するのは語の組と回数だけ。
@@ -64,6 +95,7 @@ struct Settings: Codable {
         whisperPath = try c.decodeIfPresent(String.self, forKey: .whisperPath) ?? d.whisperPath
         modelPath = try c.decodeIfPresent(String.self, forKey: .modelPath) ?? d.modelPath
         useMLXForDictation = try c.decodeIfPresent(Bool.self, forKey: .useMLXForDictation) ?? d.useMLXForDictation
+        modelGuideDismissed = try c.decodeIfPresent(Bool.self, forKey: .modelGuideDismissed) ?? d.modelGuideDismissed
         dropSelfCorrections = try c.decodeIfPresent(Bool.self, forKey: .dropSelfCorrections) ?? d.dropSelfCorrections
         startSound = try c.decodeIfPresent(String.self, forKey: .startSound) ?? d.startSound
         stopSound = try c.decodeIfPresent(String.self, forKey: .stopSound) ?? d.stopSound
@@ -85,25 +117,25 @@ struct Settings: Codable {
         customPolishInstructions = try c.decodeIfPresent(String.self, forKey: .customPolishInstructions) ?? d.customPolishInstructions
     }
 
-    static func load() -> Settings {
+    static func load(readOnly: Bool = false, from url: URL = Paths.settings) -> Settings {
         do {
-            let data = try Data(contentsOf: Paths.settings)
+            let data = try Data(contentsOf: url)
             return try JSONDecoder().decode(Settings.self, from: data)
         } catch {
-            if FileManager.default.fileExists(atPath: Paths.settings.path) {
+            if FileManager.default.fileExists(atPath: url.path) {
                 Log.write("settings.json を読めなかったので既定値を使う: \(error)")
             }
             let fresh = Settings()
-            fresh.save()
+            if !readOnly { fresh.save(to: url) }
             return fresh
         }
     }
 
-    func save() {
+    func save(to url: URL = Paths.settings) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(self) else { return }
-        try? data.write(to: Paths.settings)
+        try? data.write(to: url)
     }
 
     /// 実際に使う whisper-cli。見つからなければ nil。
@@ -118,10 +150,27 @@ struct Settings: Codable {
 
     var resolvedMeetingModel: URL {
         let full = Paths.models.appendingPathComponent("ggml-large-v3-q5_0.bin")
-        return FileManager.default.fileExists(atPath: full.path) ? full : resolvedModel
+        return FileManager.default.fileExists(atPath: full.path) ? full : meetingDefaultModel
     }
+
+    /// 会議の照合用モデルは従来どおり modelPath または turbo を使う。
+    var meetingDefaultModel: URL { modelPath.isEmpty ? Paths.turboModel : URL(fileURLWithPath: modelPath) }
 
     var resolvedModel: URL {
         modelPath.isEmpty ? Paths.defaultModel : URL(fileURLWithPath: modelPath)
+    }
+
+    var dictationModelState: DictationModelState {
+        let fm = FileManager.default
+        return DictationModelState.resolve(
+            largeV3Exists: fm.fileExists(atPath: Paths.largeV3Model.path),
+            turboExists: fm.fileExists(atPath: Paths.turboModel.path),
+            modelPath: modelPath,
+            useMLX: mlxForDictation
+        )
+    }
+
+    var showsModelGuide: Bool {
+        dictationModelState.shouldShowGuide(dismissed: modelGuideDismissed)
     }
 }

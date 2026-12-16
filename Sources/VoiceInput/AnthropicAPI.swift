@@ -6,8 +6,9 @@ import Security
 enum AnthropicKeychain {
     private static var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "com.ishot.voice-input.anthropic", kSecAttrAccount as String: "api-key"] }
-    static func read() -> String? {
+    static func read(allowInteraction: Bool = true) -> String? {
         var q = query; q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne
+        if !allowInteraction { q[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
         var result: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let data = result as? Data,
               let key = String(data: data, encoding: .utf8), !key.isEmpty else { return nil }
@@ -41,7 +42,7 @@ enum AnthropicAPI {
             case .invalidKey: return "Anthropic の API キーは sk-ant- で始まる文字列です。"
             case .keychain(let status): return "キーチェーンに保存できませんでした（\(status)）。"
             case .http(let code, let message): return "Claude API がエラーを返しました（\(code)）: \(message)"
-            case .refusal: return "Claude が応答を控えました。仕上げを中止しました。"
+            case .refusal: return "Claude が応答を控えました。"
             case .truncated: return "Claude API の応答が途中で切れました。"
             }
         }

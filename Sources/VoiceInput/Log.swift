@@ -2,6 +2,7 @@ import Foundation
 
 /// 何が起きたかを後から追えるようにする。GUIアプリは標準出力が見えないため必ずファイルに残す。
 enum Log {
+    @TaskLocal static var suppressed = false
     private static let queue = DispatchQueue(label: "com.ishot.voice-input.log")
     private static let formatter: DateFormatter = {
         let f = DateFormatter()
@@ -13,6 +14,7 @@ enum Log {
     nonisolated(unsafe) static var testSkipsFile = false
 
     static func write(_ message: String) {
+        guard !suppressed else { return }
         let line = "[\(formatter.string(from: Date()))] \(message)\n"
         FileHandle.standardError.write(line.data(using: .utf8)!)
         guard !testSkipsFile else { return }

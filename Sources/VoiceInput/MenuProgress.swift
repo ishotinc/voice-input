@@ -1,67 +1,67 @@
 import AppKit
 
-/// Progress exists only in the existing status item. No windows, screen captures, or text persistence.
+/// メニューバーの中だけで、録音の長さと認識にかかった時間を知らせる。
 final class MenuProgress {
+    struct Recognition {
+        let duration: TimeInterval?
+        var destination: String
+        let started: Date
+
+        var headline: String {
+            guard let duration, duration.isFinite, duration > 0 else { return "認識中" }
+            let seconds = max(1, Int(duration.rounded()))
+            return "認識中（\(seconds)秒の録音）"
+        }
+
+        func display(now: Date = Date()) -> Display {
+            let elapsed = max(0, Int(now.timeIntervalSince(started)))
+            let title = "\(headline) \(elapsed)秒経過"
+            let symbol = elapsed % 2 == 0 ? "hourglass.tophalf.filled" : "hourglass.bottomhalf.filled"
+            return Display(symbol: symbol, title: title, tooltip: "\(title)\n入力先: \(destination)")
+        }
+    }
+
     struct Display {
         let symbol: String
         let title: String
         let tooltip: String
     }
-    var onChange: ((Display) -> Void)?
-    private var timer: Timer?
-    private var started = Date()
-    private var destination = ""
-    private var message = ""
-    private var detail = ""
-    private var generation = 0
 
-    func begin(destination: String) {
-        timer?.invalidate(); generation += 1
-        started = Date(); self.destination = destination
-        message = "文字起こし中"; detail = "停止した音声を文字にしています。"
-        tick()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+    var onChange: (() -> Void)?
+    private(set) var recognition: Recognition?
+    private var timer: Timer?
+
+    func begin(_ recognition: Recognition) {
+        reset()
+        self.recognition = recognition
+        onChange?()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.onChange?() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
-    func update(_ message: String, detail: String) {
-        self.message = message; self.detail = detail; tick()
-    }
-    private func tick() {
-        let elapsed = Int(Date().timeIntervalSince(started))
-        let title = elapsed < 60 ? "\(elapsed)s" : "\(elapsed / 60):\(String(format: "%02d", elapsed % 60))"
-        onChange?(Display(symbol: elapsed % 2 == 0 ? "hourglass.tophalf.filled" : "hourglass.bottomhalf.filled",
-                          title: title, tooltip: "\(message) · 経過\(elapsed)秒\n\(detail)\n入力先: \(destination)"))
-    }
-    func finish(error: String? = nil) {
-        timer?.invalidate(); timer = nil
-        generation += 1
-        if let error {
-            onChange?(Display(symbol: "exclamationmark.circle", title: "", tooltip: "確認が必要です\n" + error))
-        } else {
-            let token = generation
-            onChange?(Display(symbol: "checkmark", title: "", tooltip: "貼り付け完了"))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                guard let self, self.generation == token else { return }
-                self.onChange?(Display(symbol: "mic", title: "", tooltip: "音声入力・待機中"))
-            }
-        }
-    }
+
     func reset() {
-        timer?.invalidate(); timer = nil; generation += 1
+        timer?.invalidate()
+        timer = nil
+        recognition = nil
     }
+
+    deinit { reset() }
+
     static func selfTest() -> Bool {
         let windowsBefore = NSApplication.shared.windows.count
         let progress = MenuProgress()
-        var display: Display?
-        progress.onChange = { display = $0 }
-        progress.begin(destination: "test")
-        let working = display?.title == "0s" && display?.symbol.hasPrefix("hourglass") == true
-        progress.update("AI", detail: "2/3")
-        let detail = display?.tooltip.contains("2/3") == true
-        progress.finish(error: "network")
-        let failure = display?.symbol == "exclamationmark.circle"
-        progress.finish()
-        let complete = display?.symbol == "checkmark"
+        let started = Date()
+        var updates = 0
+        progress.onChange = { updates += 1 }
+        progress.begin(Recognition(duration: 17.4, destination: "テスト", started: started))
+        let display = progress.recognition?.display(now: started.addingTimeInterval(3))
         progress.reset()
-        return working && detail && failure && complete && NSApplication.shared.windows.count == windowsBefore
+        return updates == 1
+            && display?.title == "認識中（17秒の録音） 3秒経過"
+            && display?.tooltip == "認識中（17秒の録音） 3秒経過\n入力先: テスト"
+            && display?.symbol == "hourglass.bottomhalf.filled"
+            && progress.recognition == nil
+            && NSApplication.shared.windows.count == windowsBefore
     }
 }

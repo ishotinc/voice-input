@@ -14,8 +14,7 @@ enum Inserter {
         var changeCount: Int
     }
 
-    private static func snapshot() -> Snapshot {
-        let pb = NSPasteboard.general
+    private static func snapshot(from pb: NSPasteboard = .general) -> Snapshot {
         var items: [[String: Data]] = []
         for item in pb.pasteboardItems ?? [] {
             var payload: [String: Data] = [:]
@@ -27,8 +26,7 @@ enum Inserter {
         return Snapshot(items: items, changeCount: pb.changeCount)
     }
 
-    private static func restore(_ snap: Snapshot, ourChangeCount: Int) {
-        let pb = NSPasteboard.general
+    private static func restore(_ snap: Snapshot, ourChangeCount: Int, to pb: NSPasteboard = .general) {
         // 貼り付け後にユーザーが別のものをコピーしていたら、そちらを壊さない
         guard pb.changeCount == ourChangeCount else {
             Log.write("クリップボードが書き換わっていたので復元しない")
@@ -49,9 +47,30 @@ enum Inserter {
     enum InsertError: LocalizedError {
         /// 貼れなかったが、クリップボードには入れてある。
         case noAccessibility
+        case eventPostFailed
+        case clipboardWriteFailed
         var errorDescription: String? {
-            "クリップボードに入れました。⌘V で貼り付けてください（自動で貼るには、アクセシビリティかオートメーションの許可が要ります）。"
+            switch self {
+            case .noAccessibility:
+                return "クリップボードに入れました。⌘V で貼り付けてください（自動で貼るには、アクセシビリティかオートメーションの許可が要ります）。"
+            case .eventPostFailed:
+                return "クリップボードに入れましたが、⌘V を送れませんでした。手動で貼り付けてください。"
+            case .clipboardWriteFailed:
+                return "クリップボードに文章を保存できませんでした。"
+            }
         }
+    }
+
+    enum PasteAttempt {
+        case skipped
+        case sent(Date)
+        case failed
+    }
+
+    static func attemptPaste(shouldPaste: () -> Bool, send: () -> Date?) -> PasteAttempt {
+        guard shouldPaste() else { return .skipped }
+        guard let sentAt = send() else { return .failed }
+        return .sent(sentAt)
     }
 
     /// - Parameters:
@@ -63,13 +82,17 @@ enum Inserter {
     static func insert(_ text: String,
                        into target: NSRunningApplication?,
                        shouldPaste: @escaping () -> Bool = { true },
+                       onPasteSent: @escaping (Date) -> Void = { _ in },
                        completion: @escaping (Error?) -> Void) {
         let body = text.trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
         guard !body.isEmpty else { completion(nil); return }
 
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(body, forType: .string)
+        guard pb.setString(body, forType: .string) else {
+            completion(InsertError.clipboardWriteFailed)
+            return
+        }
 
         guard shouldPaste() else { completion(nil); return }
         let clipboardVersion = pb.changeCount
@@ -91,7 +114,19 @@ enum Inserter {
                     completion(InsertError.noAccessibility)
                     return
                 }
-                sendCommandV()
+                switch attemptPaste(
+                    shouldPaste: { shouldPaste() && pb.changeCount == clipboardVersion },
+                    send: sendCommandV
+                ) {
+                case .skipped:
+                    completion(nil)
+                    return
+                case .failed:
+                    completion(InsertError.eventPostFailed)
+                    return
+                case .sent(let sentAt):
+                    onPasteSent(sentAt)
+                }
                 // Keep the transcript available for manual paste after auto-paste.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                     completion(nil)
@@ -107,20 +142,22 @@ enum Inserter {
 
     /// ⌘V を送らずに、控え→書き換え→復元だけを確かめる。デバッグ用。
     static func testSnapshotRoundTrip(replacing text: String) -> Bool {
-        let pb = NSPasteboard.general
-        let before = pb.string(forType: .string)
-        let snap = snapshot()
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        let original = "もとの中身"
+        guard pb.setString(original, forType: .string) else { return false }
+        let snap = snapshot(from: pb)
         pb.clearContents()
-        pb.setString(text, forType: .string)
+        guard pb.setString(text, forType: .string) else { return false }
         let ours = pb.changeCount
-        restore(snap, ourChangeCount: ours)
-        return pb.string(forType: .string) == before
+        restore(snap, ourChangeCount: ours, to: pb)
+        return pb.string(forType: .string) == original
     }
 
-    private static func sendCommandV() {
+    private static func sendCommandV() -> Date? {
         guard let source = CGEventSource(stateID: .combinedSessionState) else {
             Log.write("CGEventSource を作れなかった")
-            return
+            return nil
         }
         // 押しっぱなしの修飾キーを拾わないよう、⌘だけを明示する
         source.setLocalEventsFilterDuringSuppressionState(
@@ -130,11 +167,12 @@ enum Inserter {
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: v, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: v, keyDown: false) else {
             Log.write("キーイベントを作れなかった")
-            return
+            return nil
         }
         down.flags = .maskCommand
         up.flags = .maskCommand
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+        return Date()
     }
 }

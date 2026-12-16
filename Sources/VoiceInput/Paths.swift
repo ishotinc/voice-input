@@ -6,6 +6,8 @@ enum Paths {
         .appendingPathComponent(".voice-input", isDirectory: true)
 
     static var models: URL { root.appendingPathComponent("models", isDirectory: true) }
+    static var mlxModels: URL { root.appendingPathComponent("mlx-models", isDirectory: true) }
+    static var mlxLargeV3: URL { mlxModels.appendingPathComponent("large-v3", isDirectory: true) }
     static var tmp: URL { root.appendingPathComponent("tmp", isDirectory: true) }
     static var terms: URL { root.appendingPathComponent("terms.json") }
     /// AI補正が直した語の組（自動で足した語）。手書きの terms.json とは分けて持つ。
@@ -68,7 +70,12 @@ enum Paths {
     }
 
     /// 既定のモデル。設定で上書きできる。
-    static var defaultModel: URL { models.appendingPathComponent("ggml-large-v3-turbo-q5_0.bin") }
+    static var turboModel: URL { models.appendingPathComponent("ggml-large-v3-turbo-q5_0.bin") }
+    static var largeV3Model: URL { models.appendingPathComponent("ggml-large-v3-q5_0.bin") }
+    static var defaultModel: URL {
+        defaultModel(largeV3Exists: FileManager.default.fileExists(atPath: largeV3Model.path))
+    }
+    static func defaultModel(largeV3Exists: Bool) -> URL { largeV3Exists ? largeV3Model : turboModel }
 
     /// whisper-cli の探索順。Homebrew と自前ビルドの両方を見る。
     static let whisperCandidates = [

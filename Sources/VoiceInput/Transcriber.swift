@@ -9,6 +9,17 @@ struct Transcriber {
     var fastMode: Bool = false
     var useMLX: Bool = false
 
+    enum Method: String {
+        case mlx = "MLX"
+        case resident = "whisper.cpp 常駐"
+        case cli = "CLI"
+    }
+
+    struct Recognition {
+        let text: String
+        let method: Method
+    }
+
     enum TranscribeError: LocalizedError {
         case whisperMissing
         case modelMissing(String)
@@ -19,7 +30,7 @@ struct Transcriber {
             case .whisperMissing:
                 return "whisper-cli が見つかりません。`brew install whisper-cpp` を実行してください。"
             case .modelMissing(let p):
-                return "モデルがありません: \(p)"
+                return "音声認識モデルが見つかりません（\(p)）。ヘルプの手順に沿ってモデルを導入してください。\n\(DictationModelState.helpURL.absoluteString)"
             case .failed(let code, let err):
                 return "文字起こしに失敗しました（終了コード \(code)）: \(err)"
             }
@@ -29,22 +40,29 @@ struct Transcriber {
     static func hasRunawayRepetition(_ text: String) -> Bool {
         text.range(of: #"(.{1,24}?)\1{7,}"#, options: .regularExpression) != nil
     }
+
     func transcribe(_ audio: URL) throws -> String {
-        let text = try recognize(audio)
-        guard Self.hasRunawayRepetition(text) else { return text }
+        try transcribeDetailed(audio).text
+    }
+
+    func transcribeDetailed(_ audio: URL) throws -> Recognition {
+        let first = try recognize(audio)
+        guard Self.hasRunawayRepetition(first.text) else { return first }
         Log.write("異常反復を検出: ヒントなし・精度設定で同じ音声を再認識")
         var retry = self; retry.initialPrompt = ""; retry.fastMode = false; retry.useMLX = false
         let repaired = try retry.recognize(audio)
-        guard !repaired.isEmpty, !Self.hasRunawayRepetition(repaired) else {
+        guard !repaired.text.isEmpty, !Self.hasRunawayRepetition(repaired.text) else {
             throw TranscribeError.failed(-1, "同じ語の異常な反復が再認識でも解消しませんでした。")
         }
         return repaired
     }
-    private func recognize(_ audio: URL) throws -> String {
+
+    private func recognize(_ audio: URL) throws -> Recognition {
         if useMLX {
             do {
-                return try ResidentTranscriber.transcribe(audio: audio, modelPath: modelPath, language: language,
+                let text = try ResidentTranscriber.transcribe(audio: audio, modelPath: modelPath, language: language,
                     prompt: initialPrompt, fastMode: fastMode, useMLX: true)
+                return Recognition(text: text, method: .mlx)
             } catch { Log.write("MLX認識失敗: 保存済み音声をwhisper.cppで再試行") }
         }
         guard FileManager.default.isExecutableFile(atPath: whisperPath) else {
@@ -55,8 +73,9 @@ struct Transcriber {
         }
 
         do {
-            return try ResidentTranscriber.transcribe(audio: audio, modelPath: modelPath, language: language,
-                                                      prompt: initialPrompt, fastMode: fastMode)
+            let text = try ResidentTranscriber.transcribe(audio: audio, modelPath: modelPath, language: language,
+                                                          prompt: initialPrompt, fastMode: fastMode)
+            return Recognition(text: text, method: .resident)
         } catch { Log.write("whisper常駐を使えないためCLIで変換") }
 
         let process = Process()
@@ -104,7 +123,8 @@ struct Transcriber {
             throw TranscribeError.failed(process.terminationStatus, stderrText.suffix(400).description)
         }
 
-        return (String(data: outData, encoding: .utf8) ?? "")
+        let text = (String(data: outData, encoding: .utf8) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return Recognition(text: text, method: .cli)
     }
 }

@@ -40,22 +40,24 @@ struct MeetingRecord: Codable {
     var model: String = "claude-sonnet-5"
 
     static var root: URL { URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".voice-input/meetings") }
-    var directory: URL { Self.root.appendingPathComponent(folderName ?? id) }
+    var directory: URL { directory(in: Self.root) }
+    func directory(in root: URL) -> URL { root.appendingPathComponent(folderName ?? id) }
     var displayTitle: String {
         let date = DateFormatter(); date.dateFormat = "yyyy-MM-dd"
         let calendar = ["Meet会議", "会議議事録"].contains(title) ? "" : title.trimmingCharacters(in: .whitespacesAndNewlines)
         return [date.string(from: startedAt), calendar, generatedTitle ?? "議事録"].filter { !$0.isEmpty }.joined(separator: "｜")
     }
-    mutating func nameFolder() throws {
+    mutating func nameFolder(in root: URL = MeetingRecord.root) throws {
         guard folderName == nil else { return }
         let safe = String(displayTitle.components(separatedBy: CharacterSet(charactersIn: "/:\n\r\0")).joined(separator: " ").prefix(70))
         let target = safe + " [" + String(id.prefix(8)) + "]"
-        let previous = directory
-        try FileManager.default.moveItem(at: previous, to: Self.root.appendingPathComponent(target))
+        let previous = directory(in: root)
+        try FileManager.default.moveItem(at: previous, to: root.appendingPathComponent(target))
         folderName = target
-        try save()
+        try save(in: root)
     }
-    func save() throws {
+    func save(in root: URL = MeetingRecord.root) throws {
+        let directory = directory(in: root)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(self).write(to: directory.appendingPathComponent("meeting.json"), options: .atomic)

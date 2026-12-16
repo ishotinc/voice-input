@@ -121,17 +121,3 @@ enum ClientDictionary {
                              truncated: raw.truncated || selected.count < cache.entries.count, unavailable: false)
     }
 }
-
-/// Each recording owns one snapshot; later folder selections cannot change its reference.
-final class ReferencePreparation {
-    private let group = DispatchGroup()
-    private var context: ClientContext?
-    init(folder: String, cachedOnly: Bool = false) {
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            if !folder.isEmpty { self.context = cachedOnly ? ClientDictionary.cached(folder: folder) : ClientDictionary.prepare(folder: folder) }
-            self.group.leave()
-        }
-    }
-    func wait() -> ClientContext? { group.wait(); return context }
-}
