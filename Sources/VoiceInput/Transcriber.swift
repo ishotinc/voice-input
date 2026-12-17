@@ -71,7 +71,7 @@ struct Transcriber {
                     if let result { return Recognition(text: result, method: .mlx) }
                 }
                 let text = try ResidentTranscriber.transcribe(audio: audio, modelPath: modelPath, language: language,
-                    prompt: initialPrompt, fastMode: fastMode, useMLX: true, session: early?.session)
+                    prompt: initialPrompt, fastMode: fastMode, useMLX: true, session: early?.session, draft: early?.draft ?? "")
                 return Recognition(text: text, method: .mlx)
             } catch { Log.write("MLX認識失敗: 保存済み音声をwhisper.cppで再試行") }
         }

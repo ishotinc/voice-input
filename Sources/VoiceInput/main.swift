@@ -664,7 +664,7 @@ if let i = args.firstIndex(of: "--early-recognition-test") {
 }
 
 if args.contains("--selftest") {
-    exit(SelfTest.run() && EarlyTests.run() && PreviewEditTests.run() && ConversationTests.run() ? 0 : 1)
+    exit(SelfTest.run() && LivePreviewPanel.testDrag() && EarlyTests.run() && PreviewEditTests.run() && ConversationTests.run() ? 0 : 1)
 }
 
 if args.contains("--format") {

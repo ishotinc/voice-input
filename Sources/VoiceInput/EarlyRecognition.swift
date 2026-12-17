@@ -10,13 +10,14 @@ struct EarlyKey: Equatable {
 /// All mutable recording state belongs to queue. Neither HTTP nor the
 /// post-stop wait runs on that queue or on the capture thread.
 final class EarlyRecognition {
-    typealias Send = (Data, EarlyKey, String, String, Bool) -> String?
+    typealias Send = (Data, EarlyKey, String, String, Bool, String) -> String?
     private final class Job {
-        let id = UUID().uuidString
+        let id: String
         let done = DispatchGroup()
         let prefix: Data
         var text: String?
-        init(_ prefix: Data) {
+        init(_ prefix: Data, reviewOnly: Bool = false) {
+            id = (reviewOnly ? "review-" : "") + UUID().uuidString
             self.prefix = prefix
             done.enter()
         }
@@ -24,9 +25,38 @@ final class EarlyRecognition {
     let session = UUID().uuidString
     private let queue = DispatchQueue(label: "voice.early")
     private let send: Send
+    private let recheck: (Data, EarlyKey, String, String) -> Void
     private let cancelJob: (String) -> Void
     private var key: EarlyKey?
     private var stopped: Bool
+    private var candidates = StableDraft()
+    private var liveDraft: String { candidates.proposal }
+    private var review: Job?
+    private var snapshot = ""
+    private var lastReview = -1
+    private var lastStableSize = 0
+    var draft: String { queue.sync { liveDraft } }
+
+    func updateDraft(_ text: String) {
+        queue.async {
+            guard !self.stopped else { return }
+            self.candidates.update(text)
+            self.schedule()
+        }
+    }
+    // Apple may deliver the final syllables while the MLX encoder is busy.
+    // Do not hold up either the capture queue or the final request.
+    func offerFinalDraft(_ text: String) {
+        queue.async {
+            guard !text.isEmpty, self.liveDraft != text else { return }
+            self.candidates.update(text)
+            let hint = self.liveDraft
+            DispatchQueue.global(qos: .userInitiated).async { [session = self.session] in
+                ResidentTranscriber.offerHint(hint, session: session)
+            }
+        }
+    }
+
     private var audio = Data()
     private var current: Job?
     private var window: Job?
@@ -36,14 +66,17 @@ final class EarlyRecognition {
     private var lastAttempt = -16000
     private var windows = 0
     private var lastWindowCheck = 0
+    private var lastProbe = 0
     private(set) var reason = "切れ目なし"
 
     init(key: EarlyKey? = nil, meeting: Bool = false,
          send: @escaping Send = ResidentTranscriber.early,
+         recheck: @escaping (Data, EarlyKey, String, String) -> Void = ResidentTranscriber.recheck,
          cancel: @escaping (String) -> Void = ResidentTranscriber.cancelEarly) {
         self.key = key
         stopped = meeting
         self.send = send
+        self.recheck = recheck
         cancelJob = cancel
     }
 
@@ -103,7 +136,7 @@ final class EarlyRecognition {
         queue.async {
             guard !self.stopped else { return }
             self.audio.append(Self.pcm(samples))
-            if self.audio.count > 63999000 { self.discard(); self.stopped = true; return }
+            if self.audio.count > 63999000 { self.discard(); self.discardWindow(); self.collectReview(cancel: true); self.stopped = true; return }
             while self.scanned + 640 <= self.audio.count {
                 let end = self.scanned + 640
                 if Self.audible(self.audio[self.scanned..<end]) {
@@ -119,10 +152,67 @@ final class EarlyRecognition {
         }
     }
 
+    // Never wait for tentative text. Only use completed work as a proposal.
+    private func collectReview(cancel: Bool) {
+        guard let job = review else { return }
+        if job.done.wait(timeout: .now()) == .success {
+            if let text = job.text { candidates.review(text, snapshot: snapshot) }
+        } else if cancel {
+            cancelJob(job.id)
+        } else { return }
+        review = nil
+    }
+
+    private func scheduleReview(_ key: EarlyKey) {
+        guard key.language == "ja", review == nil, window == nil else { return }
+        let position = scanned % 960000
+        let block = scanned / 960000
+        // After 30 s, Apple may trail the speaker or stop updating. Ask
+        // Whisper for a new proposal as the incomplete window grows.
+        if block == 0 {
+            guard candidates.stable.count >= lastStableSize + 10,
+                  position >= 5 * 32000, position <= 9 * 32000,
+                  position >= 7 * 32000 || scanned - lastVoice >= 3200,
+                  lastReview < 0 else { return }
+        } else {
+            // Keep refreshing even while the live preview is available.
+            guard position >= 5 * 32000, position < 27 * 32000,
+                  scanned - lastReview >= 5 * 32000,
+                  scanned - lastVoice < 3200 else { return }
+            // This pass also checks the complete windows. Do not interrupt
+            // it with a redundant refresh three seconds into the same pass.
+            lastWindowCheck = scanned
+        }
+        lastReview = scanned
+        lastStableSize = candidates.stable.count
+        snapshot = candidates.stable
+        let job = Job(audio, reviewOnly: block > 0)
+        review = job
+        inference.async { [send, session, liveDraft] in
+            if block > 0 {
+                Self.suggest(job.prefix, session: session, hasDraft: !liveDraft.isEmpty)
+            }
+            job.text = send(job.prefix, key, session, job.id, false, liveDraft)
+            job.done.leave()
+        }
+    }
+
     private func schedule() {
         guard !stopped, let key, lastVoice > 0 else { return }
         guard current == nil else { return }
-        if window?.done.wait(timeout: .now()) == .success { window = nil }
+        collectReview(cancel: false)
+        if let job = window, job.done.wait(timeout: .now()) == .success {
+            if job.text == nil && scanned - lastWindowCheck >= 32000 { windows = 0 }
+            window = nil
+        }
+        // A louder ending may invalidate a still-running prefix. Only the
+        // server compares model inputs. The capture queue never waits for it.
+        if let job = window, scanned - lastProbe >= 3 * 32000, scanned < 120 * 32000 {
+            lastProbe = scanned
+            DispatchQueue.global(qos: .userInitiated).async { [audio, recheck, session] in
+                recheck(audio, key, session, job.id)
+            }
+        }
         // Include the right-hand context of the last STFT frame. A full window
         // may still be running when the speaker pauses. Queue the exact prefix
         // behind it, without losing that pause or cancelling the stable window.
@@ -130,20 +220,28 @@ final class EarlyRecognition {
         let pause = scanned - lastVoice >= 9600 && scanned - lastAttempt >= 32000
         // Recheck completed windows during long speech. A louder syllable
         // may have shifted Whisper's global mel floor since the last pass.
-        let refresh = complete > 0 && scanned - lastWindowCheck >= 6 * 32000
-        let full = !pause && (complete > windows || refresh) && window == nil
-        guard full || pause else { return }
+        let refresh = complete > 0 && scanned - lastWindowCheck >= (complete < 4 ? 3 : 6) * 32000
+        let full = !pause && (complete > windows || (refresh && review == nil)) && window == nil
+        guard full || pause else { scheduleReview(key); return }
+        collectReview(cancel: true)
         let job = Job(audio)
+        let suggestWindow = full && complete > windows && complete >= 2
+            && key.language == "ja" && !liveDraft.isEmpty
         if full {
             windows = complete
             lastWindowCheck = scanned
+            lastProbe = scanned
             window = job
         } else {
             lastAttempt = scanned
             current = job
         }
-        inference.async { [send, session] in
-            job.text = send(job.prefix, key, session, job.id, full)
+        inference.async { [send, session, liveDraft] in
+            if suggestWindow {
+                let range = ((complete - 1) * 960000)..<(complete * 960000)
+                LiveTranscriber.suggestTail(Data(job.prefix[range]), session: session, index: complete - 1)
+            }
+            job.text = send(job.prefix, key, session, job.id, full, liveDraft)
             job.done.leave()
         }
     }
@@ -159,12 +257,34 @@ final class EarlyRecognition {
     }
 
     func cancel() {
-        queue.sync { stopped = true; discard(); discardWindow(); audio = Data() }
+        queue.sync { stopped = true; collectReview(cancel: true); discard(); discardWindow(); audio = Data() }
+    }
+
+    static func tailRange(_ bytes: Int) -> Range<Int>? {
+        let start = bytes / 960000 * 960000
+        guard bytes > 16 * 32000, bytes <= 63999000, bytes.isMultiple(of: 2), bytes - start >= 32000 else { return nil }
+        return start..<bytes
+    }
+
+    static func suggestionRange(_ bytes: Int, hasDraft: Bool) -> Range<Int>? {
+        guard let range = tailRange(bytes) else { return nil }
+        if range.count > 16 * 32000 && (range.lowerBound > 0 || hasDraft) {
+            return (bytes - 7 * 32000)..<bytes
+        }
+        return range
+    }
+
+    private static func suggest(_ data: Data, session: String, hasDraft: Bool) {
+        guard let range = suggestionRange(data.count, hasDraft: hasDraft) else { return }
+        let index = range.lowerBound / 960000
+        LiveTranscriber.suggestTail(Data(data[range]), session: session, index: index,
+                                    suffix: range.lowerBound != index * 960000)
     }
 
     func finish(_ data: Data, key expected: EarlyKey) -> String? {
         let candidate: Job? = queue.sync {
             stopped = true
+            collectReview(cancel: true)
             audio = Data()
             guard let job = current else {
                 if windows > 0 { reason = "30秒窓のみ" }
@@ -194,7 +314,25 @@ final class EarlyRecognition {
             current = nil
             return job
         }
-        guard let job = candidate else { return nil }
+        guard let job = candidate else {
+            // Only suggest the current, incomplete window. The final MLX
+            // request still receives the entire original recording.
+            if expected.language == "ja" {
+                Self.suggest(data, session: session, hasDraft: !draft.isEmpty)
+            }
+            return nil
+        }
+        // Additional silence can change Whisper's last window. Keep the
+        // verified full windows, but score the actual ending before paste.
+        if data.count >= 960000 && data.count != job.prefix.count {
+            reason = "末尾の無音を再照合"
+            if job.done.wait(timeout: .now()) != .success { cancelJob(job.id) }
+            let hint = draft
+            if expected.language == "ja" {
+                Self.suggest(data, session: session, hasDraft: !hint.isEmpty)
+            }
+            return send(data, expected, session, "", false, hint)
+        }
         // Each HTTP request already has a deadline. A second, shorter
         // deadline here would discard valid work and rerun the entire file
         // when an occupied GPU needs longer than 30 s.

@@ -833,6 +833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let onText: (String) -> Void = { [weak self] text in
                 guard let self, self.livePreviewToken == token else { return }
                 let status = self.state == .recording ? "録音中" : "仕上げ中…"
+                self.earlyRecognition?.updateDraft(text)
                 self.previewEdits.update(text)
                 self.livePreviewPanel.update(status: status, text: self.previewEdits.visible, for: token)
             }
@@ -943,7 +944,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let previewToken = livePreviewToken
         recorder.onLevel = nil
         recorder.onSamples = nil
-        liveTranscriber?.finish(nil)
+        liveTranscriber?.finish { [weak self, weak early] ok in
+            guard ok else { return }
+            DispatchQueue.main.async {
+                guard let self, let previewToken, self.livePreviewToken == previewToken,
+                      !self.previewEdits.hasEdits else { return }
+                early?.offerFinalDraft(self.previewEdits.visible)
+            }
+        }
         if let previewToken { livePreviewPanel.update(status: "仕上げ中…", for: previewToken) }
         let job = enqueueDictation(duration: recording.duration, destination: targetApp?.localizedName, started: stoppedAt)
         play(settings.stopSound)
@@ -1274,12 +1282,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     activePreview?.emit("差し替え認識の誤文です")
                     check("言い直しても削除済みの文字は出ない", app.livePreviewPanel.displayedText == "差し替え認識の文です")
                 }
+                // A silent fixture can finish while AppKit services events
+                // during the click. Observe the queued state before releasing it.
+                if silent { app.work.suspend() }
                 app.livePreviewPanel.clickForTest(finish: true)
                 check("\(name): 仕上げ中の小窓", app.livePreviewPanel.isVisible &&
                       (previewFails || activePreview?.finishing == true))
             }
             check("\(name): 認識中のメニューに録音の長さを表示",
                   app.headline?.title == "認識中（1秒の録音）")
+            if silent && !redo { app.work.resume() }
 
             guard waitForWork(app) else {
                 check("\(name): 録音処理が完了", false)

@@ -14,7 +14,7 @@ protocol LiveTranscriptionCore: AnyObject, Sendable {
     func cancel()
 }
 
-/// 録音中の表示専用。認識文はログ・保存・貼り付けに渡さない。
+/// 途中表示と録音内の照合候補。認識文はログ・保存・貼り付けに渡さない。
 // 状態はロックで保護し、コアへの操作は直列キューで行う。
 final class LiveTranscriber: LivePreviewTranscribing, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.ishot.voice-input.live-transcriber", qos: .userInitiated)
@@ -268,4 +268,30 @@ extension LiveTranscriber {
         print((passed ? "✅ " : "❌ ") + "準備完了後に cancel して参照を手放しても認識コアを停止・解放")
         return passed
     }
+}
+
+extension LiveTranscriber {
+    /// An independent, in-memory pass over the last incomplete Whisper window.
+    /// No downloading, playback or waiting for the result on the paste path.
+    static func suggestTail(_ pcm: Data, session: String, index: Int, suffix: Bool = false) {
+        guard #available(macOS 26, *) else { return }
+        Task.detached(priority: .userInitiated) {
+            let locale = Locale(identifier: "ja-JP")
+            let module = SpeechTranscriber(locale: locale, preset: .transcription)
+            guard await AssetInventory.status(forModules: [module]) == .installed,
+                  let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else { return }
+            let box = TailText()
+            let core = Core(transcriber: module, format: format, onText: { box.text = $0 })
+            do { try await core.start() } catch { return }
+            core.consume(pcm.withUnsafeBytes { bytes in
+                bytes.bindMemory(to: Int16.self).map { Float($0) / 32768 }
+            })
+            let success = await withCheckedContinuation { done in core.finish { done.resume(returning: $0) } }
+            guard success, !box.text.isEmpty else { return }
+            ResidentTranscriber.offerHint(box.text, session: session, tailIndex: index, suffix: suffix)
+        }
+    }
+
+    // The Core result task is the only writer. finish joins it before reading.
+    private final class TailText { var text = "" }
 }

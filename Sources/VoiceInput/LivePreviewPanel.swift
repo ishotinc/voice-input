@@ -8,6 +8,22 @@ final class LivePreviewPanel {
     private let panel: NSPanel
     private let content = ContentView(frame: NSRect(origin: .zero, size: statusSize))
     private var generation: UUID?
+    private var movedOrigin: NSPoint?
+
+    private func bounded(_ origin: NSPoint, size: NSSize, on screen: NSScreen) -> NSPoint {
+        let area = screen.visibleFrame
+        return NSPoint(x: max(area.minX, min(origin.x, area.maxX - size.width)),
+                       y: max(area.minY, min(origin.y, area.maxY - size.height)))
+    }
+
+    private func move(to point: NSPoint, offset: NSPoint) {
+        guard generation != nil,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(point) })
+                ?? panel.screen ?? NSScreen.main else { return }
+        let proposed = NSPoint(x: point.x - offset.x, y: point.y - offset.y)
+        panel.setFrameOrigin(bounded(proposed, size: panel.frame.size, on: screen))
+        movedOrigin = panel.frame.origin
+    }
     var isVisible: Bool { panel.isVisible }
     var displayedText: String { content.text }
     var isStatusOnly: Bool { panel.frame.size == Self.statusSize }
@@ -22,6 +38,7 @@ final class LivePreviewPanel {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = false
         panel.hidesOnDeactivate = false
+        content.movePanel = { [weak self] point, offset in self?.move(to: point, offset: offset) }
     }
 
     func level(_ peak: Float, token: UUID) {
@@ -34,7 +51,10 @@ final class LivePreviewPanel {
         generation = token
         content.begin(cancel: cancel, finish: finish)
         render(status: "録音中", text: "")
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+        if let movedOrigin, let screen = NSScreen.screens.first(where: { $0.frame.contains(movedOrigin) }) {
+            panel.setFrameOrigin(bounded(movedOrigin, size: panel.frame.size, on: screen))
+        } else if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+            movedOrigin = nil
             panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.midX - panel.frame.width / 2,
                                          y: screen.visibleFrame.minY + 70))
         }
@@ -61,12 +81,42 @@ final class LivePreviewPanel {
         if frame.size != size {
             frame.origin.x = frame.midX - size.width / 2
             frame.size = size
+            if let screen = panel.screen {
+                frame.origin = bounded(frame.origin, size: size, on: screen)
+            }
             panel.setFrame(frame, display: panel.isVisible)
             panel.invalidateShadow()
         }
     }
 
     private final class ContentView: NSView {
+        var movePanel: ((NSPoint, NSPoint) -> Void)?
+        private var dragOffset: NSPoint?
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func mouseDown(with event: NSEvent) {
+            dragOffset = event.locationInWindow
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let window, let dragOffset else { return }
+            movePanel?(window.convertPoint(toScreen: event.locationInWindow), dragOffset)
+        }
+
+        override func mouseUp(with event: NSEvent) { dragOffset = nil }
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            if doneButton.isHidden {
+                addCursorRect(bounds, cursor: .openHand)
+            } else {
+                addCursorRect(NSRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - 40)), cursor: .openHand)
+                addCursorRect(NSRect(x: 36, y: bounds.height - 40, width: bounds.width - 76, height: 40), cursor: .openHand)
+            }
+        }
+
         private let cancelButton = NSButton()
         private let doneButton = NSButton()
         private var onCancel: (() -> Void)?
@@ -79,6 +129,7 @@ final class LivePreviewPanel {
 
         func begin(cancel: @escaping () -> Void, finish: @escaping () -> Void) {
             end()
+            dragOffset = nil
             onCancel = cancel
             onFinish = finish
             elapsed = 0
@@ -151,8 +202,10 @@ final class LivePreviewPanel {
         func update(status: String, text: String) -> NSSize {
             let recording = status == "録音中"
             if !recording { end() }
+            let changed = doneButton.isHidden == recording
             cancelButton.isHidden = !recording
             doneButton.isHidden = !recording
+            if changed { window?.invalidateCursorRects(for: self) }
             self.status = recording ? "聞き取り中…" : status
             self.text = text
             needsDisplay = true
@@ -215,6 +268,44 @@ final class LivePreviewPanel {
 
     func clickForTest(finish: Bool) {
         content.press(finish: finish)
+    }
+
+    static func testDrag() -> Bool {
+        guard let screen = NSScreen.main else { return false }
+        let preview = LivePreviewPanel()
+        let token = UUID()
+        preview.generation = token
+        let area = screen.visibleFrame
+        let original = NSPoint(x: area.midX - statusSize.width / 2, y: area.minY + 70)
+        preview.panel.setFrameOrigin(original)
+        preview.render(status: "録音中", text: "")
+        let view = preview.content
+        view.layoutSubtreeIfNeeded()
+        guard view.hitTest(NSPoint(x: 15, y: 20)) is NSButton,
+              view.hitTest(NSPoint(x: 415, y: 20)) is NSButton else { return false }
+        func drag(_ delta: CGFloat) {
+            func event(_ type: NSEvent.EventType, _ x: CGFloat) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 20), modifierFlags: [],
+                    timestamp: 0, windowNumber: preview.panel.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: 1)!
+            }
+            view.mouseDown(with: event(.leftMouseDown, 100))
+            view.mouseDragged(with: event(.leftMouseDragged, 100 + delta))
+            view.mouseUp(with: event(.leftMouseUp, 100))
+        }
+        drag(40)
+        let moved = preview.panel.frame.origin
+        guard abs(moved.x - original.x - 40) <= 1 else { return false }
+        preview.update(status: "録音中", text: String(repeating: "移動", count: 120), for: token)
+        guard preview.panel.frame.origin == moved else { return false }
+        preview.update(status: "仕上げ中…", for: token)
+        drag(-30)
+        guard abs(preview.panel.frame.minX - moved.x + 30) <= 1 else { return false }
+        drag(100000)
+        guard area.contains(preview.panel.frame) else { return false }
+        preview.close(for: token)
+        print("PASS: 録音・仕上げ中のドラッグ、ボタン、文字更新、画面端")
+        return true
     }
 
     static func renderSamples(to folder: URL) throws {
