@@ -40,6 +40,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 自己テストだけ true。
     private var avoidKeychainForCheck = false
     private let aiPanel = AIStatusPanel()
+    private var earlyRecognition: EarlyRecognition?
+    private var recordingPipeline: RecordingPipeline?
+    private var previewEdits = PreviewEdits()
+    private let previewBackspace = PreviewBackspace()
+    private let livePreviewPanel = LivePreviewPanel()
+    private var livePreviewToken: UUID?
+    private var liveTranscriber: LivePreviewTranscribing?
+    private var liveTranscriberForCheck: ((@escaping (String) -> Void) -> LivePreviewTranscribing)?
     private let recoveryNoticePanel = AIStatusPanel()
     private let modelGuidePanel = AIStatusPanel()
     private var settings = Settings.load(readOnly: AppDelegate.settingsReadOnlyForChecks)
@@ -106,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         meeting.canStartBackground = { [weak self] in self?.state != .recording }
         meeting.onChange = { [weak self] in
             guard let self else { return }
+            if self.meeting.isBusy { self.earlyRecognition?.cancel(); self.earlyRecognition = nil; self.recordingPipeline = nil }
             if !self.meeting.isBusy && self.meeting.status.hasPrefix("要確認:") {
                 self.setLastError(self.meeting.status, googleFailureKind: self.meeting.statusFailureKind)
                 Log.write(self.meeting.status)
@@ -184,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         termLearning.shutdown()
         textReplacementTimer?.invalidate()
+        closeLivePreview()
         recorder.discard()
         // 未完了の録音は終了時に削除しない。変換完了時だけ片付ける。
         ResidentTranscriber.shutdown()
@@ -275,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         SettingsSnapshot(
             idle: state == .idle,
             useScreenContext: settings.useScreenContext,
+            livePreview: settings.livePreview,
             contextStatus: settings.useScreenContext ? contextStatus : "オフ",
             hasClientFolder: !settings.selectedClientFolder.isEmpty,
             provider: settings.aiProvider,
@@ -296,6 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func performSettings(_ command: SettingsCommand) {
         switch command {
         case .toggleScreenContext: toggleContext()
+        case .toggleLivePreview:
+            settings.livePreview.toggle(); settings.save()
         case .registerName: registerClientName()
         case .openTerms: openTerms()
         case .showPermissions: showPermissions(nil)
@@ -655,7 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showAPIKeySettings() {
         let alert = NSAlert()
         alert.messageText = "Claude APIキー"
-        alert.informativeText = "Anthropic Console（console.anthropic.com）で発行したキー（sk-ant- で始まる）を貼り付けてください。接続先が Claude のとき、会議の議事録と自動の語の確認にこのキーを使います（使った分だけ Anthropic から請求されます）。キーを入れない場合は、Claude Code の Max プランのログインを使います。"
+        alert.informativeText = "Anthropic Console（console.anthropic.com）で発行したキー（sk-ant- で始まる）を貼り付けてください。接続先が Claude のとき、会議の議事録にこのキーを使います（従量課金）。キーがない場合は Claude Code Max を使います。貼り付け後の語の確認は Max の Haiku 5.5 だけを使います。"
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
         field.placeholderString = AnthropicAPI.hasKey ? "保存済み（変えるときだけ貼り付け）" : "sk-ant-..."
         alert.accessoryView = field
@@ -792,6 +805,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         prepareSelectedDictionary()
         recordingScreenPreparation = settings.useScreenContext ? ScreenPreparation(app: targetApp) : nil
         contextStatus = settings.useScreenContext ? "端末内のみ・画面の文字を取得中" : "オフ"
+        closeLivePreview()
+        if settings.livePreview {
+            let token = livePreviewPanel.show(cancel: { [weak self] in
+                guard let self, self.state == .recording else { return }
+                self.recordingCue.cancelStart()
+                self.closeLivePreview()
+                self.recorder.discard()
+                self.recordingScreenPreparation = nil
+                self.recordingClient = nil
+                self.restoreDictationState()
+            }, finish: { [weak self] in
+                guard let self, self.state == .recording else { return }
+                self.endRecording()
+            })
+            recorder.onLevel = { [weak self] value in self?.livePreviewPanel.level(value, token: token) }
+            livePreviewToken = token
+            if recorderStartForCheck == nil {
+                let destination = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                previewBackspace.start { [weak self] in
+                    guard let self, self.state == .recording, self.livePreviewToken == token,
+                          let destination, NSWorkspace.shared.frontmostApplication?.processIdentifier == destination else { return false }
+                    self.erasePreview()
+                    return true
+                }
+            }
+            let onText: (String) -> Void = { [weak self] text in
+                guard let self, self.livePreviewToken == token else { return }
+                let status = self.state == .recording ? "録音中" : "仕上げ中…"
+                self.previewEdits.update(text)
+                self.livePreviewPanel.update(status: status, text: self.previewEdits.visible, for: token)
+            }
+            let transcriber = liveTranscriberForCheck?(onText) ?? LiveTranscriber(onText: onText)
+            liveTranscriber = transcriber
+        }
+        if settings.mlxForDictation && !meeting.isBusy && ResidentTranscriber.earlyAvailable {
+            let early = EarlyRecognition()
+            earlyRecognition = early
+            recordingPipeline = RecordingPipeline(settings: settings, screen: recordingScreenPreparation,
+                                                  client: recordingClient, early: early)
+        }
+        recorder.onSamples = { [weak liveTranscriber, weak earlyRecognition] samples in
+            liveTranscriber?.append(samples)
+            earlyRecognition?.append(samples)
+        }
         recorder.onReady = { [weak self] in
             guard let self, self.state == .recording else { return }
             self.recordingCue.playStart(self.settings.startSound) { [weak self] in
@@ -807,6 +864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             self.recorder.discard()
+            self.closeLivePreview()
             self.setLastError(message); self.state = .idle; self.restoreDictationState()
             Log.write(message)
         }
@@ -818,12 +876,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The cue is emitted by onReady after the capture worker supplies audio.
         } catch {
             recordingClient = nil
+            closeLivePreview()
             setLastError(error.localizedDescription)
             recorder.discard()
             Log.write("録音を開始できない: \(error.localizedDescription)")
             state = .idle
             restoreDictationState()
         }
+    }
+
+    private func erasePreview() {
+        guard state == .recording, let token = livePreviewToken else { return }
+        previewEdits.backspace()
+        livePreviewPanel.update(status: "録音中", text: previewEdits.visible, for: token)
+    }
+
+    private func closeLivePreview(for token: UUID? = nil) {
+        if let token, token != livePreviewToken { return }
+        previewBackspace.stop()
+        previewEdits = PreviewEdits()
+        recordingPipeline = nil
+        earlyRecognition?.cancel(); earlyRecognition = nil
+        liveTranscriber?.cancel()
+        liveTranscriber = nil
+        recorder.onLevel = nil
+        recorder.onSamples = nil
+        if let current = livePreviewToken { livePreviewPanel.close(for: current) }
+        livePreviewToken = nil
     }
 
     private func restoreDictationState() {
@@ -849,12 +928,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func endRecording() {
         let stoppedAt = Date()
+        previewBackspace.stop()
+        let edits = previewEdits
         recordingCue.cancelStart()
-        guard let recording = recordingForCheck?() ?? recorder.stop() else {
+        let stopped = recordingForCheck.map { $0() } ?? recorder.stop()
+        guard let recording = stopped else {
+            closeLivePreview()
             state = .idle
             restoreDictationState()
             return
         }
+        let early = earlyRecognition
+        earlyRecognition = nil
+        let previewToken = livePreviewToken
+        recorder.onLevel = nil
+        recorder.onSamples = nil
+        liveTranscriber?.finish(nil)
+        if let previewToken { livePreviewPanel.update(status: "仕上げ中…", for: previewToken) }
         let job = enqueueDictation(duration: recording.duration, destination: targetApp?.localizedName, started: stoppedAt)
         play(settings.stopSound)
 
@@ -862,11 +952,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let target = targetApp
         let client = recordingClient
         recordingClient = nil
-        let screenPreparation = recordingScreenPreparation
+        let preparedPipeline = recordingPipeline?.ready
+        recordingPipeline = nil
+        let context = recordingScreenPreparation?.ready
         recordingScreenPreparation = nil
         work.async { [weak self] in
             guard let self else { return }
-            let context = screenPreparation?.wait()
+            defer {
+                early?.cancel()
+                if let previewToken { DispatchQueue.main.async { self.closeLivePreview(for: previewToken) } }
+            }
             DispatchQueue.main.async {
                 self.contextStatus = context.map { "端末内のみ・\($0.focusedText.count)文字を取得" }
                     ?? "端末内のみ・画面の文字を取得できませんでした"
@@ -906,11 +1001,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             let clientMessage = client?.status ?? (settings.selectedClientFolder.isEmpty ? "顧客資料: 未選択" : "顧客辞書: 今回は未使用")
             DispatchQueue.main.async { self.clientStatus = clientMessage }
-            let pipeline = DictationPipeline.production(settings: settings, screen: context, client: client)
+            let pipeline = preparedPipeline ?? DictationPipeline.production(settings: settings, screen: context, client: client, early: early)
+            let recognize = recognitionForCheck ?? pipeline.recognize
             let processed = pipeline.run(
                 audio: recording.url,
                 metrics: audioMetrics,
-                recognize: recognitionForCheck ?? pipeline.recognize
+                recognize: { url in
+                    let final = try recognize(url)
+                    return Transcriber.Recognition(text: edits.applying(to: final.text), method: final.method)
+                }
             )
             let paste: DictationPipeline.PasteResult
             switch processed {
@@ -963,10 +1062,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         requireFrontmost: Bool = false,
         onPasteSent: ((Date) -> Void)? = nil
     ) -> Bool {
-        if warning == nil, let result, let pasteForCheck {
-            return pasteForCheck(result, requireFrontmost, onPasteSent)
-        }
-
         // Keep delivery in recording order, including the asynchronous paste callback.
         let delivered = DispatchSemaphore(value: 0)
         var succeeded = false
@@ -982,6 +1077,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let warning { complete(warning); return }
             guard let result, !result.text.isEmpty else {
                 complete("入力できる文章がありませんでした。")
+                return
+            }
+            if let pasteForCheck = self.pasteForCheck {
+                let sent = pasteForCheck(result, requireFrontmost, onPasteSent)
+                complete(sent ? nil : "貼り付け失敗（テスト）")
                 return
             }
             self.lastWarnings = result.styleWarnings
@@ -1017,6 +1117,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         delivered.wait()
         return succeeded
+    }
+
+    private final class PreviewForCheck: LivePreviewTranscribing {
+        let emit: (String) -> Void
+        var cancelled = false
+        var finishing = false
+
+        init(_ emit: @escaping (String) -> Void) { self.emit = emit }
+        func append(_ samples: [Float]) {}
+        func finish(_ completion: ((Bool) -> Void)?) { finishing = true }
+        func cancel() { cancelled = true }
     }
 
     static func runDictationRouteTests() -> Bool {
@@ -1085,7 +1196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         func runCase(_ name: String, redo: Bool = false, learnTerms: Bool = true,
-                     delivered: Bool = true, silent: Bool = false) {
+                     delivered: Bool = true, silent: Bool = false, previewFails: Bool = false, edit: Bool = false) {
             let audio = folder.appendingPathComponent("rec-\(UUID().uuidString).wav")
             do { try writeSampleWav(to: audio) }
             catch {
@@ -1098,10 +1209,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             app.recoveryFolder = folder.appendingPathComponent(UUID().uuidString, isDirectory: true)
             app.ignoreRecoveryResolution = true
             app.settingsLoaderForCheck = { makeSettings(learnTerms: learnTerms) }
+            var activePreview: PreviewForCheck?
+            app.liveTranscriberForCheck = { emit in
+                if previewFails { return LiveTranscriber(prepare: { _ in nil }, onText: emit) }
+                let instance = PreviewForCheck(emit)
+                activePreview = instance
+                return instance
+            }
             var recognitionCalls = 0
             app.recognitionForCheck = { _ in
                 recognitionCalls += 1
-                return Transcriber.Recognition(text: "差し替え認識の文です。", method: .cli)
+                return Transcriber.Recognition(text: edit ? "差し替え認識の誤文です。" : "差し替え認識の文です。", method: .cli)
             }
             var pasted: [String] = []
             var timingMessages: [String] = []
@@ -1145,24 +1263,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
                 check("通常録音中のメニューは「録音中」", app.headline?.title == "録音中")
-                app.endRecording()
+                check("\(name): 文字がない間は状態だけの小窓", app.livePreviewPanel.isStatusOnly)
+                activePreview?.emit("途中表示だけの文です。")
+                check("\(name): 録音中の小窓", app.livePreviewPanel.isVisible &&
+                      app.livePreviewPanel.displayedText == (previewFails ? "" : "途中表示だけの文です。"))
+                if edit {
+                    activePreview?.emit("差し替え認識の誤")
+                    app.erasePreview()
+                    check("Backspaceで小窓の末尾を削除", app.livePreviewPanel.displayedText == "差し替え認識の")
+                    activePreview?.emit("差し替え認識の誤文です")
+                    check("言い直しても削除済みの文字は出ない", app.livePreviewPanel.displayedText == "差し替え認識の文です")
+                }
+                app.livePreviewPanel.clickForTest(finish: true)
+                check("\(name): 仕上げ中の小窓", app.livePreviewPanel.isVisible &&
+                      (previewFails || activePreview?.finishing == true))
             }
             check("\(name): 認識中のメニューに録音の長さを表示",
                   app.headline?.title == "認識中（1秒の録音）")
 
-            let workFinished = DispatchSemaphore(value: 0)
-            app.work.async { workFinished.signal() }
-            let deadline = Date().addingTimeInterval(5)
-            var finished = workFinished.wait(timeout: .now()) == .success
-            while !finished && Date() < deadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-                finished = workFinished.wait(timeout: .now()) == .success
-            }
-            guard finished else {
+            guard waitForWork(app) else {
                 check("\(name): 録音処理が完了", false)
                 return
             }
             app.termLearning.waitUntilIdle()
+            if !redo {
+                check("\(name): 小窓を閉じる", !app.livePreviewPanel.isVisible && app.livePreviewToken == nil)
+                if !silent { check("\(name): 本認識の文字を貼る", pasted == ["差し替え認識の文です"]) }
+            }
 
             check("\(name): 認識と貼り付けの回数", recognitionCalls == (silent ? 0 : 1)
                   && pasted.count == (silent ? 0 : 1))
@@ -1181,7 +1308,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        runCase("通常録音の貼り付け成功後")
+        func waitForWork(_ app: AppDelegate) -> Bool {
+            var finished = false
+            app.work.async { DispatchQueue.main.async { finished = true } }
+            let deadline = Date().addingTimeInterval(5)
+            while !finished && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            return finished
+        }
+
+        let app = AppDelegate()
+        app.meeting.suspendBackgroundRetry()
+        app.recoveryFolder = folder.appendingPathComponent("overlap-recovery", isDirectory: true)
+        app.ignoreRecoveryResolution = true
+        app.microphoneAuthorizedForCheck = true
+        app.settingsLoaderForCheck = { makeSettings(learnTerms: false) }
+        app.recorderStartForCheck = {}
+        var previews: [PreviewForCheck] = []
+        app.liveTranscriberForCheck = { emit in
+            let preview = PreviewForCheck(emit)
+            previews.append(preview)
+            return preview
+        }
+
+        app.recordingForCheck = { nil }
+        app.beginRecording()
+        app.livePreviewPanel.clickForTest(finish: false)
+        check("×で録音を取り消して待機に戻る", !app.livePreviewPanel.isVisible && app.state == .idle)
+        app.beginRecording()
+        app.endRecording()
+        check("録音を取り消したら小窓を閉じる", !app.livePreviewPanel.isVisible && previews.last?.cancelled == true)
+
+        app.beginRecording()
+        app.recorder.onFailure?("録音プロセスの停止（テスト）")
+        check("音声が届く前の録音失敗で小窓を閉じる", !app.livePreviewPanel.isVisible && previews.last?.cancelled == true)
+
+        app.recorderStartForCheck = { throw CocoaError(.fileWriteUnknown) }
+        app.beginRecording()
+        check("録音開始に失敗したら小窓を閉じる", !app.livePreviewPanel.isVisible && previews.last?.cancelled == true)
+
+        app.recorderStartForCheck = {}
+        let firstAudio = folder.appendingPathComponent("overlap-first.wav")
+        let secondAudio = folder.appendingPathComponent("overlap-second.wav")
+        do {
+            try writeSampleWav(to: firstAudio)
+            try writeSampleWav(to: secondAudio)
+            var audio = firstAudio
+            app.recordingForCheck = { Recorder.Recording(url: audio, duration: 1, peak: 0.1, rms: 0.05) }
+            let releaseFirst = DispatchSemaphore(value: 0)
+            app.recognitionForCheck = { url in
+                if url == firstAudio, releaseFirst.wait(timeout: .now() + 5) != .success { throw CocoaError(.fileReadUnknown) }
+                return Transcriber.Recognition(text: "本認識の文です。", method: .cli)
+            }
+            app.pasteForCheck = { _, _, _ in true }
+            app.beginRecording()
+            let first = previews.last
+            first?.emit("前の録音の文字")
+            app.endRecording()
+            audio = secondAudio
+            app.beginRecording()
+            let second = previews.last
+            first?.emit("遅れて届いた前の録音の文字")
+            check("前の録音の文字が次の小窓に出ない",
+                  first?.cancelled == true && app.livePreviewPanel.displayedText.isEmpty)
+            second?.emit("次の録音の文字")
+            releaseFirst.signal()
+            check("最初の仕上げが完了しても次の小窓が開いている",
+                  waitForWork(app) && app.livePreviewPanel.isVisible && app.livePreviewPanel.displayedText == "次の録音の文字")
+            app.endRecording()
+            check("次の仕上げが完了すると小窓が閉じる",
+                  waitForWork(app) && !app.livePreviewPanel.isVisible && second?.cancelled == true)
+        } catch {
+            check("続けて録音するテスト用の音声", false)
+        }
+
+        runCase("途中表示が終わる前の貼り付け成功")
+        runCase("録音中の削除を最終入力にも反映", edit: true)
+        runCase("途中表示の準備失敗時", previewFails: true)
         runCase("貼り付け失敗時", delivered: false)
         runCase("無音時", silent: true)
         runCase("前回の録音からやり直す", redo: true)

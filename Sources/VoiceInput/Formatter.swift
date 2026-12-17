@@ -6,7 +6,7 @@ struct FormatResult {
     var styleWarnings: [String] = []
 }
 
-/// Whisper の出力を「そのまま指示として通る短い文」に直す。
+/// Whisper の出力を話した順に文章として整える。
 /// 順番は voice-input-tool.md の 1→4 に揃えている。
 struct Formatter {
     var terms: TermDictionary
@@ -14,7 +14,7 @@ struct Formatter {
     var dropSelfCorrections: Bool
     /// 英数字と日本語の間に半角スペースを入れるか（「UTAGE のファネル」）。
     var spaceAroundLatin: Bool
-    /// 最後の「。」を落とすか。1行の指示は句点なしのほうが指示として読みやすい。
+    /// 文章全体の末尾の「。」を落とすか。
     var trimTrailingPeriod: Bool
 
     init(terms: TermDictionary, forbiddenWords: [String], dropSelfCorrections: Bool = true,
@@ -33,9 +33,10 @@ struct Formatter {
         text = removeSpokenNoise(text)
         text = fixPunctuation(text)
         text = insertMissingCommas(text)
-        text = splitIntoBullets(text)
         if spaceAroundLatin { text = spaceLatin(text) }
-        if trimTrailingPeriod { text = dropTrailingPeriod(text) }
+        if trimTrailingPeriod {
+            while text.hasSuffix("。") { text.removeLast() }
+        }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return FormatResult(text: text, styleWarnings: styleWarnings(in: text))
     }
@@ -121,7 +122,7 @@ struct Formatter {
         return text
     }
 
-    // MARK: - 3. 句読点と改行
+    // MARK: - 3. 句読点
 
     func fixPunctuation(_ input: String) -> String {
         var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -147,26 +148,6 @@ struct Formatter {
             guard re.numberOfMatches(in: sentence, range: range) >= 2 else { return sentence }
             return re.stringByReplacingMatches(in: sentence, range: range, withTemplate: "$1、")
         }.joined()
-    }
-
-    /// 「〜して、〜して、〜して」と続いたら箇条書きに割る。Claude Code には箇条書きのほうが通る。
-    func splitIntoBullets(_ input: String) -> String {
-        let sentences = splitSentences(input)
-        var out: [String] = []
-        for sentence in sentences {
-            let parts = sentence
-                .replacingOccurrences(of: "。", with: "")
-                .components(separatedBy: "、")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            let teCount = parts.dropLast().filter { $0.hasSuffix("て") || $0.hasSuffix("で") }.count
-            if parts.count >= 3 && teCount >= 2 {
-                out.append(contentsOf: parts.map { "- \($0)" })
-            } else {
-                out.append(sentence)
-            }
-        }
-        return out.joined(separator: "\n")
     }
 
     /// 英数字と日本語がぶつかるところに半角スペースを入れる。
@@ -203,16 +184,6 @@ struct Formatter {
             i = j
         }
         return String(out)
-    }
-
-    /// 各行の末尾の句点を落とす。1行1指示なので句点は要らない。
-    /// 「！」「？」は意味が変わるので残す。
-    func dropTrailingPeriod(_ input: String) -> String {
-        input.components(separatedBy: "\n").map { line -> String in
-            var l = line
-            while l.hasSuffix("。") { l.removeLast() }
-            return l
-        }.joined(separator: "\n")
     }
 
     func splitSentences(_ input: String) -> [String] {

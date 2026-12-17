@@ -15,6 +15,50 @@ final class ResidentTranscriber {
     private var childPID: Int32 = 0
     private var stopping = false
 
+    // Snapshot only a ready endpoint. Never queue speculative HTTP behind
+    // a final transcription, or cancellation behind the request it cancels.
+    private static func readyURL() -> URL? {
+        mlxShared.stateLock.lock()
+        defer { mlxShared.stateLock.unlock() }
+        guard mlxShared.process?.isRunning == true else { return nil }
+        return mlxShared.baseURL
+    }
+    static var earlyAvailable: Bool { readyURL() != nil }
+
+    static func cancelEarly(_ id: String) {
+        guard let base = readyURL() else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var request = URLRequest(url: base.appendingPathComponent("cancel"))
+            request.httpMethod = "POST"
+            request.setValue(id, forHTTPHeaderField: "X-Early-Job")
+            _ = try? mlxShared.request(request, timeout: 2)
+        }
+    }
+
+    static func early(_ pcm: Data, _ key: EarlyKey, _ session: String, _ id: String, _ full: Bool) -> String? {
+        guard let base = readyURL(), let port = base.port, mlxShared.ownsPort(UInt16(port)) else { return nil }
+        var wav = Data("RIFF".utf8)
+        func word(_ n: Int) { withUnsafeBytes(of: UInt32(n).littleEndian) { wav.append(contentsOf: $0) } }
+        word(pcm.count + 36)
+        wav.append(Data("WAVEfmt ".utf8))
+        word(16); word(0x10001); word(16000); word(32000); word(0x100002)
+        wav.append(Data("data".utf8)); word(pcm.count); wav.append(pcm)
+        let boundary = "VoiceInput-" + UUID().uuidString
+        var request = URLRequest(url: base.appendingPathComponent("inference"))
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
+        request.setValue(session, forHTTPHeaderField: "X-Recording")
+        request.setValue(id, forHTTPHeaderField: "X-Early-Job")
+        if full { request.setValue("full", forHTTPHeaderField: "X-Windows") }
+        request.httpBody = multipart(audio: wav, boundary: boundary, language: key.language, prompt: key.prompt, fastMode: false)
+        guard let data = try? mlxShared.request(request, timeout: 90),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return nil }
+        if !full && CommandLine.arguments.contains("--early-recognition-test"), let hits = json["reused"] {
+            print("再利用した30秒窓: \(hits)件")
+        }
+        return json["text"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     enum ResidentError: Error { case unavailable, startup, response, tooLarge }
     static var serverPath: String? {
         ["/opt/homebrew/bin/whisper-server", "/usr/local/bin/whisper-server"].first { FileManager.default.isExecutableFile(atPath: $0) }
@@ -35,7 +79,7 @@ final class ResidentTranscriber {
     }
 
     static func shutdown() { shared.stop(permanent: true); mlxShared.stop(permanent: true) }
-    static func transcribe(audio: URL, modelPath: URL, language: String, prompt: String, fastMode: Bool, useMLX: Bool = false) throws -> String {
+    static func transcribe(audio: URL, modelPath: URL, language: String, prompt: String, fastMode: Bool, useMLX: Bool = false, session: String? = nil) throws -> String {
         let shared = useMLX ? mlxShared : Self.shared
         return try shared.queue.sync {
             try shared.start(modelPath: modelPath)
@@ -49,10 +93,14 @@ final class ResidentTranscriber {
             var request = URLRequest(url: base.appendingPathComponent("inference"))
             request.httpMethod = "POST"
             request.setValue("multipart/form-data; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
+            if useMLX { request.setValue(session, forHTTPHeaderField: "X-Recording") }
             request.httpBody = body
             do {
                 let data = try shared.request(request, timeout: 600)
                 guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any], let text = json["text"] as? String else { throw ResidentError.response }
+                if useMLX, session != nil, let hits = json["reused"] as? String, let count = Int(hits) {
+                    Log.write("先行認識から再利用した音声 \(count * 30)秒")
+                }
                 return text.trimmingCharacters(in: .whitespacesAndNewlines)
             } catch { shared.stop(permanent: false); throw error }
         }
@@ -78,7 +126,7 @@ final class ResidentTranscriber {
         stateLock.lock()
         if permanent { stopping = true }
         let owned = process, pid = childPID
-        process = nil; childPID = 0
+        process = nil; childPID = 0; baseURL = nil
         stateLock.unlock()
         // Signal only the child launched by this guardian, and the guardian itself.
         if let owned, owned.isRunning {
@@ -124,6 +172,7 @@ final class ResidentTranscriber {
         let port = try Self.freePort()
         let prefix = "/" + UUID().uuidString
         let owned = Process()
+        if useMLX { owned.qualityOfService = .userInitiated }
         owned.executableURL = URL(fileURLWithPath: "/bin/sh")
         // The guardian kills its child if the app exits, including unexpected app termination.
         let guardian = "parent=$1; shift; child=; trap 'if [ -n \"$child\" ]; then kill -TERM \"$child\" 2>/dev/null; wait \"$child\"; fi; exit' TERM INT HUP; \"$@\" & child=$!; echo VOICE_SERVER_PID=$child; while kill -0 \"$parent\" 2>/dev/null && kill -0 \"$child\" 2>/dev/null; do sleep 1; done; kill -TERM \"$child\" 2>/dev/null; wait \"$child\""
@@ -131,7 +180,9 @@ final class ResidentTranscriber {
                            "-m", modelPath.path, "--host", "127.0.0.1", "--port", String(port), "--request-path", prefix,
                            "--public", "/dev/null", "-l", "ja", "-sns", "-nt", "-t", "4"]
         if useMLX {
-            guard let helper = Bundle.main.url(forResource: "mlx-server", withExtension: "py") else { throw ResidentError.unavailable }
+            let testHelper = CommandLine.arguments.contains("--early-recognition-test")
+                ? URL(fileURLWithPath: "Resources/mlx-server.py") : nil
+            guard let helper = Bundle.main.url(forResource: "mlx-server", withExtension: "py") ?? testHelper else { throw ResidentError.unavailable }
             owned.arguments = ["-c", guardian, "voice-input-guardian", String(ProcessInfo.processInfo.processIdentifier), executable,
                 helper.path, "--port", String(port), "--prefix", prefix,
                 "--model", Paths.mlxLargeV3.path]
@@ -170,7 +221,7 @@ final class ResidentTranscriber {
             if ownsPort(port), let data = try? request(URLRequest(url: base.appendingPathComponent("health")), timeout: 0.5),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: String], json["status"] == "ok" {
                 // UUID route plus our still-live guardian ensure no generic foreign service is reused.
-                model = modelPath.path; baseURL = base
+                stateLock.lock(); model = modelPath.path; baseURL = base; stateLock.unlock()
                 Log.write(String(format: "\(useMLX ? "MLX" : "whisper")常駐 モデル準備 %.2f秒", ProcessInfo.processInfo.systemUptime - started))
                 return
             }

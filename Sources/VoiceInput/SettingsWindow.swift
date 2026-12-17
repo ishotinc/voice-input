@@ -4,6 +4,7 @@ import AppKit
 struct SettingsSnapshot {
     var idle: Bool
     var useScreenContext: Bool
+    var livePreview: Bool = true
     var contextStatus: String
     var hasClientFolder: Bool
     var provider: AIProvider
@@ -24,7 +25,7 @@ struct SettingsSnapshot {
 
 /// 設定ウィンドウから頼む操作。中身は AppDelegate の既存の処理を呼ぶ。
 enum SettingsCommand {
-    case toggleScreenContext, registerName, openTerms, showPermissions, revealApp, openLog
+    case toggleScreenContext, toggleLivePreview, registerName, openTerms, showPermissions, revealApp, openLog
     case selectProvider(AIProvider), reconnectAI, setClaudeKey, setOpenAIKey, showJev
     case chooseClientFolder, clearClientFolder
     case connectGoogle, openMeetingData
@@ -132,6 +133,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             [caption("音声認識モデル"), row(model, button("入れ方を開く…", .openModelHelp))],
             [caption("入力画面"), checkbox("入力画面を参考にする（端末内）", .toggleScreenContext, on: \.useScreenContext, enabled: \.idle)],
             [caption(""), value(\.contextStatus)],
+            [caption("音声入力"), checkbox("話している途中に文字を出す", .toggleLivePreview, on: \.livePreview, enabled: \.idle)],
             [caption("言葉"), row(button("用語辞書を開く", .openTerms), button("人名の読みを登録…", .registerName, enabled: { $0.idle && $0.hasClientFolder }))],
             [caption("自動の語"),
              row(checkbox("貼り付け後にAIで語を確認し辞書に追加", .toggleLearnTerms, on: \.learnTerms, enabled: \.idle),
@@ -351,6 +353,10 @@ extension SettingsWindowController {
             && !generalButtons.contains { $0.title.contains("文体") }
             && toggledLearning && learning?.state == .off
 
+        let contextIndex = generalViews.firstIndex { ($0 as? NSTextField)?.stringValue == "端末内のみ・128文字を取得" }
+        let previewIndex = generalViews.firstIndex { ($0 as? NSButton)?.title == "話している途中に文字を出す" }
+        let previewPassed = contextIndex.flatMap { context in previewIndex.map { context < $0 } } == true
+
         tabs.selectedTabViewItemIndex = 1
         let aiViews = descendants(of: ai)
         let aiLabels = aiViews.compactMap { ($0 as? NSTextField)?.stringValue }
@@ -367,6 +373,7 @@ extension SettingsWindowController {
         print("\(generalPassed ? "PASS" : "FAIL"): 一般タブで自動の語の送信と画面参照の範囲を案内し、切り替えられる")
         print("\(modelPassed ? "PASS" : "FAIL"): 一般タブで音声認識モデルを表示し、入れ方を開ける")
         print("\(aiPassed ? "PASS" : "FAIL"): AIタブで用途を案内し、会議用の操作を表示する")
-        return generalPassed && modelPassed && aiPassed
+        print("\(previewPassed ? "PASS" : "FAIL"): 画面参照の状態の後に途中表示の設定を置く")
+        return generalPassed && modelPassed && aiPassed && previewPassed
     }
 }

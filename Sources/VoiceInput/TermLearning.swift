@@ -76,7 +76,8 @@ final class TermLearning {
         guard current.learnTerms, current.aiProvider == settings.aiProvider else { return }
         let timeout: TimeInterval = 120
         let deadline = Polisher.waitDeadline(timeout: timeout)
-        let polisher = Polisher(model: settings.polishModel, effort: settings.polishEffort, route: AIRoute(settings: settings))
+        // Term checks have their own model, independent of meeting minutes.
+        let polisher = Polisher(model: "claude-haiku-5-5", effort: "low", route: AIRoute(settings: settings))
         let text = paste.formatted.text
         do {
             let corrected = try polish(polisher, text, timeout) { self.isStopped || DispatchTime.now() >= deadline }

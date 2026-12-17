@@ -79,6 +79,10 @@ func runDictationTest(audio: URL, rounds: Int, showText: Bool) -> Int {
     return anyNoPaste ? 1 : 0
 }
 
+if let index = args.firstIndex(of: "--context-benchmark"), args.indices.contains(index+1) {
+    exit(ConversationTests.benchmark(URL(fileURLWithPath: args[index+1])) ? 0 : 1)
+}
+
 if let index = args.firstIndex(of: "--dictation-test") {
     guard args.indices.contains(index + 1) else {
         print("使い方: --dictation-test <wav> [--rounds N] [--text]")
@@ -580,8 +584,87 @@ if args.contains("--polish-test") {
     }
 }
 
+if let index = args.firstIndex(of: "--live-preview-render-test") {
+    guard args.indices.contains(index + 1) else { print("使い方: --live-preview-render-test <出力フォルダ>"); exit(2) }
+    _ = NSApplication.shared
+    do {
+        try LivePreviewPanel.renderSamples(to: URL(fileURLWithPath: args[index + 1], isDirectory: true))
+        print("PASS: 小窓の画像")
+        exit(0)
+    } catch {
+        print("FAIL: 小窓の画像: \(error.localizedDescription)")
+        exit(1)
+    }
+}
+
+if let index = args.firstIndex(of: "--live-preview-test") {
+    guard args.indices.contains(index + 1) else { print("使い方: --live-preview-test <wav>"); exit(2) }
+    let url = URL(fileURLWithPath: args[index + 1])
+    let file: AVAudioFile
+    do { file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false) }
+    catch { print("FAIL: WAV読み込み: \(error.localizedDescription)"); exit(1) }
+    let format = file.processingFormat
+    guard format.sampleRate == 16_000, format.channelCount == 1 else {
+        print("FAIL: 16 kHz・モノラルの WAV が必要です（入力は \(format.sampleRate) Hz・\(format.channelCount) ch）")
+        exit(1)
+    }
+    let totalFrames = file.length
+    guard totalFrames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600) else {
+        print("FAIL: WAVに音声フレームがありません")
+        exit(1)
+    }
+    let start = ProcessInfo.processInfo.systemUptime
+    let deadline = start + Double(totalFrames) / format.sampleRate + 30
+    var gotText = false
+    var finalization: (elapsed: Double, succeeded: Bool)?
+    var feedError: String?
+    let transcriber = LiveTranscriber { text in
+        gotText = gotText || !text.isEmpty
+        print(String(format: "%.2f %@", ProcessInfo.processInfo.systemUptime - start, text))
+        fflush(stdout)
+    }
+    DispatchQueue.global(qos: .userInitiated).async {
+        do {
+            while file.framePosition < totalFrames {
+                let count = AVAudioFrameCount(min(1600, totalFrames - file.framePosition))
+                try file.read(into: buffer, frameCount: count)
+                guard buffer.frameLength > 0, let channel = buffer.floatChannelData?[0] else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                transcriber.append(Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))))
+                let next = start + Double(file.framePosition) / format.sampleRate
+                let delay = next - ProcessInfo.processInfo.systemUptime
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            }
+            let audioEnded = ProcessInfo.processInfo.systemUptime
+            transcriber.finish { success in
+                let elapsed = ProcessInfo.processInfo.systemUptime - audioEnded
+                DispatchQueue.main.async { finalization = (elapsed, success) }
+            }
+        } catch {
+            DispatchQueue.main.async { feedError = error.localizedDescription }
+        }
+    }
+    while finalization == nil, feedError == nil, ProcessInfo.processInfo.systemUptime < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    }
+    transcriber.cancel()
+    if let feedError { print("FAIL: WAV読み込み: \(feedError)"); exit(1) }
+    guard let finalization else { print("FAIL: 制限時間内に途中表示が確定しませんでした"); exit(1) }
+    guard finalization.succeeded else { print("FAIL: 途中表示の認識・確定処理"); exit(1) }
+    print(String(format: "音声の終わりから確定まで %.2f秒", finalization.elapsed))
+    if gotText { print("PASS: 途中表示"); exit(0) }
+    print("FAIL: 途中表示なし"); exit(1)
+}
+
+if let i = args.firstIndex(of: "--early-recognition-test") {
+    guard args.indices.contains(i+1) else { exit(1) }
+    do { exit(try EarlyTests.benchmark(URL(fileURLWithPath: args[i+1])) ? 0 : 1) }
+    catch { print("FAIL: 先行認識", error); exit(1) }
+}
+
 if args.contains("--selftest") {
-    exit(SelfTest.run() ? 0 : 1)
+    exit(SelfTest.run() && EarlyTests.run() && PreviewEditTests.run() && ConversationTests.run() ? 0 : 1)
 }
 
 if args.contains("--format") {

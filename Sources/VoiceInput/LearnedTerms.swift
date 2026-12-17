@@ -325,11 +325,12 @@ enum HintPrompt {
     static let lead = "以下は日本語の作業指示です。"
     static let limit = 330
 
-    static func build(screen: [String], learned: [String], client: [String] = [], dictionary: [String], limit: Int = HintPrompt.limit) -> String {
+    static func build(screen: [String], learned: [String], client: [String] = [], dictionary: [String], conversation: [String] = [], limit: Int = HintPrompt.limit) -> String {
         var words: [String] = []
         var seen = Set<String>()
         var length = 0
-        for word in dictionary + learned + client + screen {
+        let candidates = dictionary + learned + conversation + client + screen
+        for word in candidates {
             let w = word.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !w.isEmpty, w.count <= 40, !w.contains("\n"), seen.insert(w).inserted else { continue }
             guard length + w.count + 1 <= limit else { continue }
@@ -343,6 +344,7 @@ enum HintPrompt {
     static func make(terms: TermDictionary, learned: LearnedTermsFile, screen: ScreenContext?, client: ClientContext?, aliases: [String: String]) -> String {
         let names = client.map { $0.validatedAliases(aliases).values.sorted() } ?? []
         return build(screen: screen?.vocabulary ?? [], learned: LearnedTerms.promptWords(from: learned),
-                     client: names + (client?.vocabulary ?? []), dictionary: terms.entries.map(\.correct))
+                     client: names + (client?.vocabulary ?? []), dictionary: terms.entries.map(\.correct),
+                     conversation: screen?.conversation ?? [])
     }
 }

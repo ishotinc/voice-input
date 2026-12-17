@@ -52,6 +52,7 @@ enum TermLearningTests {
         fi
         echo x >> "$D/calls"
         cat > "$D/payload"
+        printf '%s\\n' "$@" > "$D/arguments"
         while [ "$#" -gt 1 ]; do
           if [ "$1" = "--system-prompt" ]; then
             printf '%s' "$2" > "$D/system"
@@ -120,6 +121,10 @@ enum TermLearningTests {
         learning.waitUntilIdle()
         let sent = (try? Data(contentsOf: payload)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }
         let prompt = (try? String(contentsOf: system, encoding: .utf8)) ?? ""
+        let args = (try? String(contentsOf: folder.appendingPathComponent("arguments"), encoding: .utf8)) ?? ""
+        check("自動の語だけHaiku 5.5・lowで短い指示を使う",
+              args.contains("--model\nclaude-haiku-5-5\n") && args.contains("--effort\nlow\n")
+              && settings.polishModel == "claude-sonnet-5" && prompt.count < 250)
         check("送信は貼り付け文だけ（画面・顧客資料・文体・人名の読み・前後の発話なし）",
               count(calls) == 2 && sent == ["spoken_text": spoken] && !prompt.isEmpty
               && ["PrivateScreen", "PrivateClient", "PrivateStyle", "たかはしゆきの"].allSatisfy { !prompt.contains($0) })

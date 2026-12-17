@@ -6,6 +6,7 @@ struct ScreenContext {
     let appName: String
     let windowTitle: String
     let focusedText: String
+    var conversation: [String] = []
 
     var referenceText: String {
         String("App: \(appName)\nWindow: \(windowTitle)\nNearby text: \(focusedText)".prefix(6500))
@@ -24,9 +25,9 @@ struct ScreenContext {
             .prefix(32).map { $0 }
     }
 
-    /// Whisper のヒント。画面の語 → 最近よく直された語 → 既存辞書の順（HintPrompt）。
+    /// Whisper のヒント。優先度と長さは HintPrompt で決める。
     func initialPrompt(terms: TermDictionary, learned: [String] = []) -> String {
-        HintPrompt.build(screen: vocabulary, learned: learned, dictionary: terms.entries.map(\.correct))
+        HintPrompt.build(screen: vocabulary, learned: learned, dictionary: terms.entries.map(\.correct), conversation: conversation)
     }
 
     static func capture(app: NSRunningApplication?, allowOwnProcess: Bool = false) -> ScreenContext? {
@@ -94,47 +95,99 @@ struct ScreenContext {
         // Prefer selection; avoid traversing the whole screen or unrelated windows.
         let selected = value(focused, kAXSelectedTextAttribute) as? String ?? ""
         let text = selected.isEmpty ? (value(focused, kAXValueAttribute) as? String ?? "") : selected
-        var nearby = ""
-        var queue = element(focused, kAXParentAttribute).map { [$0] } ?? window.map { [$0] } ?? []
-        if let window { queue.append(window) }
+        // Find the nearest pane directly above this composer. Do not start
+        // from the whole window: that also traverses other chats and tabs.
+        func frame(_ node: AXUIElement) -> CGRect? {
+            var p = CGPoint.zero, s = CGSize.zero
+            guard let pos = value(node, kAXPositionAttribute), CFGetTypeID(pos) == AXValueGetTypeID(),
+                  let size = value(node, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID(),
+                  AXValueGetValue(pos as! AXValue, .cgPoint, &p),
+                  AXValueGetValue(size as! AXValue, .cgSize, &s), s.width > 0, s.height > 0 else { return nil }
+            return CGRect(origin: p, size: s)
+        }
+        func children(_ node: AXUIElement) -> [AXUIElement] {
+            (value(node, kAXVisibleChildrenAttribute) as? [AXUIElement])
+                ?? (value(node, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+        }
+        func conversationPane(_ field: CGRect) -> (AXUIElement, CGRect)? {
+            var branch = focused
+            for _ in 0..<12 {
+                guard let parent = element(branch, kAXParentAttribute),
+                      value(parent, kAXRoleAttribute) as? String != kAXWindowRole,
+                      value(parent, kAXSubroleAttribute) as? String != "AXSecureTextField" else { break }
+                if let area = frame(parent), area.minY < field.minY - 80 {
+                    for sibling in children(parent).suffix(32).reversed() where !CFEqual(sibling, branch) {
+                        guard let rect = frame(sibling), ConversationHints.isPane(rect, above: field),
+                              let role = value(sibling, kAXRoleAttribute) as? String,
+                              ["AXGroup", "AXScrollArea", "AXList", "AXWebArea", "AXOutline"].contains(role)
+                        else { continue }
+                        return (sibling, rect)
+                    }
+                }
+                branch = parent
+            }
+            return nil
+        }
+        let pane = frame(focused).flatMap(conversationPane)
+        var stack: [AXUIElement] = pane.map { [$0.0] } ?? []
+        var messages = [String]()
+        var length = 0
         var seenLabels = Set<String>()
-        var seenNodes: [AXUIElement] = []
-        var visited = 0
-        while !queue.isEmpty && visited < 240 && nearby.count < 4800 && Date() < deadline {
-            let node = queue.removeFirst()
-            if seenNodes.contains(where: { CFEqual($0, node) }) { continue }
-            seenNodes.append(node)
-            visited += 1
-            if (value(node, kAXSubroleAttribute) as? String) == "AXSecureTextField" {
-                if value(node, kAXFocusedAttribute) as? Bool == true { return unavailable("パスワード欄を除外") }
-                continue
-            }
-            if (value(node, kAXRoleAttribute) as? String) == kAXStaticTextRole,
-               let label = value(node, kAXValueAttribute) as? String, !label.isEmpty, seenLabels.insert(label).inserted {
-                nearby += String(label.prefix(1000)) + "\n"
-            }
-            if let children = value(node, kAXVisibleChildrenAttribute) as? [AXUIElement] {
-                queue.append(contentsOf: children.prefix(max(0, 240 - visited - queue.count)))
-            } else if let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
-                queue.append(contentsOf: children.prefix(max(0, 240 - visited - queue.count)))
+        var seenNodes = Set<AXUIElement>()
+        // AX children are ordered top to bottom. Visit the bottom first so
+        // long threads cannot exhaust the budget before the most recent turn.
+        while let node = stack.popLast(), let bounds = pane?.1, seenNodes.count < 240,
+              length < 4800, Date().addingTimeInterval(0.35) < deadline {
+            guard seenNodes.insert(node).inserted,
+                  let role = value(node, kAXRoleAttribute) as? String,
+                  !["AXToolbar", "AXButton", "AXTextField", "AXTextArea", "AXMenu", "AXTabGroup"].contains(role),
+                  !["AXSecureTextField", "AXLandmarkNavigation", "AXTimeGroup", "AXCodeStyleGroup"].contains(value(node, kAXSubroleAttribute) as? String ?? "")
+            else { continue }
+            if role == kAXStaticTextRole {
+                guard let rect = frame(node), rect.intersects(bounds),
+                      let label = value(node, kAXValueAttribute) as? String,
+                      label.count >= 2, ConversationHints.eligible(label), seenLabels.insert(label).inserted else { continue }
+                let part = String(label.suffix(min(1000, 4800 - length)))
+                messages.append(part)
+                length += part.count + 1
+            } else {
+                stack.append(contentsOf: children(node).suffix(max(0, 240 - seenNodes.count - stack.count)))
             }
         }
+        guard allowOwnProcess || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              let current = focusedElement(), CFEqual(current, focused) else { return nil }
+        if let window {
+            guard let active = element(application, kAXFocusedWindowAttribute), CFEqual(window, active),
+                  (value(active, kAXTitleAttribute) as? String ?? "") == title else { return nil }
+        }
+        let draft = String(text.suffix(1200))
+        let topics = ConversationHints.extract(messages.reversed(), draft: draft)
         return ScreenContext(appName: String((app.localizedName ?? "").prefix(100)),
-                             windowTitle: String(title.prefix(300)), focusedText: String(text.suffix(1200)) + "\n" + String(nearby.prefix(4800)))
+                             windowTitle: String(title.prefix(300)),
+                             focusedText: draft + "\n" + messages.joined(separator: "\n"),
+                             conversation: topics)
     }
 }
 
-/// One bounded capture running alongside audio; never persisted.
+/// A recording owns one immutable snapshot. Only background preparation
+/// for early inference may wait. The stop path takes what is already ready.
 final class ScreenPreparation {
     private let group = DispatchGroup()
     private var result: ScreenContext?
-    init(app: NSRunningApplication?) {
+
+    convenience init(app: NSRunningApplication?) {
+        self.init { ScreenContext.capture(app: app) }
+    }
+
+    init(capture: @escaping () -> ScreenContext?) {
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            self.result = ScreenContext.capture(app: app)
-            Log.write("画面参照: \(self.result?.focusedText.count ?? 0)文字取得（本文非保存）")
+            let snapshot = capture()
+            self.result = snapshot
             self.group.leave()
+            Log.write("画面参照: \(snapshot?.focusedText.count ?? 0)文字取得・話題\(snapshot?.conversation.count ?? 0)件（本文非保存）")
         }
     }
+    var ready: ScreenContext? { group.wait(timeout: .now()) == .success ? result : nil }
     func wait() -> ScreenContext? { group.wait(); return result }
 }

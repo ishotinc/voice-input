@@ -9,6 +9,9 @@ struct Transcriber {
     var fastMode: Bool = false
     var useMLX: Bool = false
 
+    var early: EarlyRecognition?
+    var earlyKey: EarlyKey { EarlyKey(language: language, prompt: initialPrompt, model: modelPath.path) }
+
     enum Method: String {
         case mlx = "MLX"
         case resident = "whisper.cpp 常駐"
@@ -60,8 +63,15 @@ struct Transcriber {
     private func recognize(_ audio: URL) throws -> Recognition {
         if useMLX {
             do {
+                if let early {
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let result = early.finish((try? EarlyRecognition.read(audio)) ?? Data(), key: earlyKey)
+                    let status = result == nil ? "不使用" : "使用"
+                    Log.write(String(format: "先行認識 \(status)（\(early.reason)） %.2f秒", ProcessInfo.processInfo.systemUptime - start))
+                    if let result { return Recognition(text: result, method: .mlx) }
+                }
                 let text = try ResidentTranscriber.transcribe(audio: audio, modelPath: modelPath, language: language,
-                    prompt: initialPrompt, fastMode: fastMode, useMLX: true)
+                    prompt: initialPrompt, fastMode: fastMode, useMLX: true, session: early?.session)
                 return Recognition(text: text, method: .mlx)
             } catch { Log.write("MLX認識失敗: 保存済み音声をwhisper.cppで再試行") }
         }

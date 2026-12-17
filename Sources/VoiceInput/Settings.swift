@@ -40,6 +40,8 @@ struct Settings: Codable {
     var modelPath: String = ""
     var useMLXForDictation: Bool = false
     var modelGuideDismissed: Bool = false
+    /// macOS 26 以降で録音中の暫定文字を小窓に表示する。
+    var livePreview: Bool = true
     var mlxForDictation: Bool { Self.shouldUseMLX(useMLXForDictation: useMLXForDictation, modelPath: modelPath) }
     static func shouldUseMLX(useMLXForDictation: Bool, modelPath: String) -> Bool {
         useMLXForDictation && (modelPath.isEmpty || URL(fileURLWithPath: modelPath).standardizedFileURL == Paths.largeV3Model.standardizedFileURL)
@@ -59,7 +61,7 @@ struct Settings: Codable {
     var keepAudioForDebug: Bool = false
     /// 使いたくない語のリスト（JSON）のパス。空なら使わない。ここから読むだけで、書き換えはしない。
     var styleWordsPath: String = ""
-    /// Claude 仕上げに使うモデル。
+    /// 会議に使うClaudeモデル。
     var polishModel: String = "claude-sonnet-5"
     var polishEffort: String = "low"
     /// AI の仕上げに使うもの。既定は Claude（今までどおり）。選んだものが使えないときは別の会社の AI に切り替えない。
@@ -96,6 +98,7 @@ struct Settings: Codable {
         modelPath = try c.decodeIfPresent(String.self, forKey: .modelPath) ?? d.modelPath
         useMLXForDictation = try c.decodeIfPresent(Bool.self, forKey: .useMLXForDictation) ?? d.useMLXForDictation
         modelGuideDismissed = try c.decodeIfPresent(Bool.self, forKey: .modelGuideDismissed) ?? d.modelGuideDismissed
+        livePreview = try c.decodeIfPresent(Bool.self, forKey: .livePreview) ?? d.livePreview
         dropSelfCorrections = try c.decodeIfPresent(Bool.self, forKey: .dropSelfCorrections) ?? d.dropSelfCorrections
         startSound = try c.decodeIfPresent(String.self, forKey: .startSound) ?? d.startSound
         stopSound = try c.decodeIfPresent(String.self, forKey: .stopSound) ?? d.stopSound

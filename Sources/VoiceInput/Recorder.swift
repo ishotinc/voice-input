@@ -245,6 +245,12 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         }
 
         do {
+            // Give the WAV writer and the capture pipe identical PCM16 values.
+            if let ch = out.floatChannelData?[0] {
+                for i in 0..<Int(out.frameLength) {
+                    ch[i] = Float(EarlyRecognition.quantize(ch[i])) / 32768
+                }
+            }
             try file.write(from: out)
             writtenFrames += Int64(out.frameLength)
             if let channel = out.floatChannelData?[0] {

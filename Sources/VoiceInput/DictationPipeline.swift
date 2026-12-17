@@ -67,7 +67,9 @@ struct DictationPipeline {
     static func production(
         settings: Settings,
         screen: ScreenContext? = nil,
-        client: ClientContext? = nil
+        client: ClientContext? = nil,
+        early: EarlyRecognition? = nil,
+        prepared: ((EarlyKey) -> Void)? = nil
     ) -> DictationPipeline {
         let dictionary = TermDictionary.loadForDictation()
         let aliases = settings.clientNameAliases[settings.selectedClientFolder] ?? [:]
@@ -84,8 +86,9 @@ struct DictationPipeline {
             language: settings.language,
             initialPrompt: prompt,
             fastMode: false,
-            useMLX: settings.mlxForDictation
+            useMLX: settings.mlxForDictation, early: early
         )
+        prepared?(transcriber.earlyKey)
         let formatter = Formatter(
             terms: dictionary.merged,
             forbiddenWords: StyleWords.load(from: settings.styleWordsPath),
@@ -250,4 +253,25 @@ enum DictationTimingLog {
             ]
         )
     }
+}
+
+
+/// Freeze the hint and dictionary for this recording. A learning update
+/// from a previous paste must not invalidate a window already decoded.
+final class RecordingPipeline {
+    private let prepared = DispatchGroup()
+    private var result: DictationPipeline?
+
+    init(settings: Settings, screen: ScreenPreparation?, client: ClientContext?, early: EarlyRecognition) {
+        prepared.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            var key: EarlyKey?
+            self.result = DictationPipeline.production(settings: settings, screen: screen?.wait(),
+                client: client, early: early, prepared: { key = $0 })
+            self.prepared.leave()
+            if let key { early.configure(key) }
+        }
+    }
+
+    var ready: DictationPipeline? { prepared.wait(timeout: .now()) == .success ? result : nil }
 }

@@ -70,15 +70,19 @@ echo "起動:       open $(pwd)/$APP"
 # ターミナルから --check を叩くと、ターミナル側の許可で通ってしまい当てにならない。
 LOG="$HOME/.voice-input/voice-input.log"
 PERM=""
+RUNNING=false
 if launchctl print "gui/$UID/com.ishot.voice-input" >/dev/null 2>&1; then
   # ビルドでは利用中のアプリを再起動しない。更新時のみinstall.shで再起動する。
-  PERM=$(grep "権限 " "$LOG" 2>/dev/null | tail -1)
+  RUNNING=true
+  PERM=$(grep "権限 " "$LOG" 2>/dev/null | tail -1 || true)
 fi
 
 echo
 echo "==> 権限の状態（アプリ自身が見たもの）"
 if [ -n "$PERM" ]; then
   echo "    ${PERM#*] }"
+elif [ "$RUNNING" = true ]; then
+  echo "    常駐中です。ログに権限の記録がありません。"
 else
   echo "    まだ常駐していません。./install.sh を実行してください。"
 fi
