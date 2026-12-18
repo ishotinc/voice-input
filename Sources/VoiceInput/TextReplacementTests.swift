@@ -12,8 +12,8 @@ enum TextReplacementTests {
         }
         check("英字の用語だけを選ぶ", Sync.isLatinTerm("Google Docs") && Sync.isLatinTerm("e-Tax")
               && !Sync.isLatinTerm("日本語") && !Sync.isLatinTerm("UTAGEの設定") && !Sync.isLatinTerm(""))
-        check("読みは英数字だけ・小文字", Sync.shortcut(for: "Google Docs") == "googledocs"
-              && Sync.shortcut(for: "e-Tax") == "etax" && Sync.shortcut(for: "日本語") == nil)
+        check("単語の読みのみ", Sync.shortcut(for: "Google Docs") == "ぐーぐるどっくす"
+              && Sync.shortcut(for: "e-Tax") == "いーたっくす" && Sync.shortcut(for: "日本語") == nil)
 
         var manual = TermDictionary()
         manual.entries = [TermEntry(correct: "Google Docs", wrong: []), TermEntry(correct: "e-Tax", wrong: []),
@@ -32,11 +32,11 @@ enum TextReplacementTests {
                       learned("日本語", registered: true)]
         let candidates = Sync.candidates(manual: manual, learned: file, excludedNames: ["clientco"])
         check("英字だけ・注記と顧客名は除外・自動の語は登録済みだけ・重複なし",
-              candidates == [Pair(shortcut: "googledocs", phrase: "Google Docs"),
-                             Pair(shortcut: "etax", phrase: "e-Tax"), Pair(shortcut: "utage", phrase: "UTAGE")])
-        let existing = [Pair(shortcut: "GOOGLEDOCS", phrase: "Other"), Pair(shortcut: "other", phrase: "E-TAX")]
-        check("同じ読みか語句があれば大小を問わず足さない",
-              Sync.plan(candidates, existing: existing) == [Pair(shortcut: "utage", phrase: "UTAGE")])
+              candidates == [Pair(shortcut: "ぐーぐるどっくす", phrase: "Google Docs"),
+                             Pair(shortcut: "いーたっくす", phrase: "e-Tax"), Pair(shortcut: "うたげ", phrase: "UTAGE")])
+        let existing = [Pair(shortcut: "ぐーぐるどっくす", phrase: "Other"), Pair(shortcut: "utage", phrase: "UTAGE")]
+        check("同じ読みは保護、既存の英字入力とかな読みは共存", Sync.plan(candidates, existing: existing) == Array(candidates.dropFirst()))
+        check("別名や未知の語を作らない", Sync.shortcut(for: "代表") == nil && Sync.shortcut(for: "unknownname") == nil && Sync.shortcut(for: "freee") == "ふりー")
         check("今回の候補同士でも読みと語句を重ねない",
               Sync.plan([Pair(shortcut: "etax", phrase: "e-Tax"), Pair(shortcut: "ETAX", phrase: "e Tax"),
                          Pair(shortcut: "docs", phrase: "E-TAX")], existing: []) == [Pair(shortcut: "etax", phrase: "e-Tax")])

@@ -3,7 +3,7 @@ import ApplicationServices
 
 /// 英字の用語を Mac のユーザ辞書（システム設定 → キーボード → ユーザ辞書）へ週1回写す。
 /// データベースには書かない。システム設定の画面を操作して足し、入ったかはデータベースを読み取り専用で開いて確かめる。
-/// オーナーが手で入れた語は消さない・変えない。同じ入力（読み）か同じ語句がすでにあれば足さない。
+/// オーナーが手で入れた語は消さない・変えない。同じ入力（読み）がすでにあれば足さない。
 enum TextReplacementSync {
     struct Pair: Codable, Hashable { var shortcut: String; var phrase: String }
 
@@ -70,11 +70,7 @@ enum TextReplacementSync {
         phrase.range(of: #"^[A-Za-z][A-Za-z0-9 .&_\-]{1,39}$"#, options: .regularExpression) != nil
     }
 
-    /// 入力（読み）は英字で打つ前提。読みは推測せず、語句を小文字にして英数字だけを残す。
-    static func shortcut(for phrase: String) -> String? {
-        let s = phrase.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
-        return s.count >= 2 ? s : nil
-    }
+    static func shortcut(for phrase: String) -> String? { Reading.kana(phrase) }
 
     /// 手書きの辞書と自動で足した語の登録済みから、写す組を作る。人名・顧客名・住所・定型文は入れない。
     static func candidates(manual: TermDictionary, learned: LearnedTermsFile, excludedNames: Set<String>) -> [Pair] {
@@ -107,10 +103,10 @@ enum TextReplacementSync {
         return names
     }
 
-    /// すでにある語と重ねない。同じ入力（読み）か同じ語句があれば足さない（大小は区別しない）。
+    /// すでにある語と重ねない。同じ入力（読み）があれば足さない（大小は区別しない）。
     static func plan(_ candidates: [Pair], existing: [Pair]) -> [Pair] {
         var shortcuts = Set(existing.map { $0.shortcut.lowercased() })
-        var phrases = Set(existing.map { $0.phrase.lowercased() })
+        var phrases = Set<String>()
         return candidates.filter {
             let shortcut = $0.shortcut.lowercased(), phrase = $0.phrase.lowercased()
             guard !shortcuts.contains(shortcut), !phrases.contains(phrase) else { return false }
